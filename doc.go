@@ -36,11 +36,18 @@
 // takes no proxy, and sends no request to another host. That is for a server
 // no authority vouches for, a device with a certificate of its own making.
 //
+// A transport given an [Authority] trusts the servers of an authority of the
+// program's own instead: each by the one URI its certificate bears, which a
+// function of the program's accepts or refuses, and by no host name, under
+// roots that may be replaced while the program runs. It consults no other
+// root, takes no proxy, and none of its connections outlives the server's
+// certificate.
+//
 // A transport given an identity ([Config.Identity]) presents a certificate
 // of its own to a server that asks for one: the one the program has at each
 // handshake, so that a certificate renewed while the program runs is
 // presented from then on. It goes with the system's roots, with
-// [Config.Roots] and with a [Pin]. Such a transport takes no proxy, and none
+// [Config.Roots], with a [Pin] and with an [Authority]. Such a transport takes no proxy, and none
 // of its connections outlives the certificate it presented on it, but under
 // a Pin, where no date is consulted: an exchange that is under way when the
 // certificate ends fails with [ErrExpired], and the next one makes a new
@@ -86,6 +93,12 @@
 //     that was presented; nothing was sent over that connection. That
 //     something stands between is not always this error: see
 //     [ErrHandshakeRefused].
+//   - [ErrAuthorityMismatch]: what a transport that has an [Authority] met
+//     is not a server of that authority: its certificate does not chain to
+//     the authority's roots of the moment, is out of its dates, or bears a
+//     URI the program refuses, or none, or several. The chain has x509's
+//     error when x509 refused, and the program's own when the program did;
+//     nothing was sent over that connection.
 //   - [ErrIdentity]: the transport had no certificate to present: its
 //     [Config.Identity] failed, with an error that is in the chain, or gave
 //     none. Nothing of the request was sent.

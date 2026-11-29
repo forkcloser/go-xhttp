@@ -45,15 +45,16 @@ type transport struct {
 	userAgent string
 	cleartext bool
 	offline   bool
-	// identified is set for a transport that has an Identity, whose TLS
-	// connections it makes itself (presenting).
-	identified bool
+	// presents is set for a transport that has an Identity or an Authority,
+	// whose TLS connections it makes itself (presenting).
+	presents bool
 }
 
 // NewTransport returns a transport under config, with a connection pool of
 // its own. Its CloseIdleConnections is the one http.Client calls. It panics
-// on a TLSLevel there is none of, and on a Pin given with Roots, a Proxy or
-// Cleartext.
+// on a TLSLevel there is none of, and on what a Config cannot say together:
+// a Pin with Roots, a Proxy or Cleartext; an Identity with a Proxy or
+// Cleartext; an Authority with Roots, a Pin, a Proxy or Cleartext.
 func NewTransport(config Config) http.RoundTripper {
 	// A Config that says both is the program's mistake: roots would not be
 	// consulted, a proxy is another server than the pinned one, and a
@@ -69,6 +70,18 @@ func NewTransport(config Config) http.RoundTripper {
 		panic("xhttp: a transport with an Identity takes no proxy and sends nothing in cleartext: " +
 			"Config.Proxy and Config.Cleartext must be unset")
 	}
+
+	// And an authority is all there is to trust a server by, as a pin is:
+	// roots of another kind or a pin beside it would not be consulted, an
+	// https proxy would be held to it, and a cleartext connection has no
+	// certificate.
+	if config.Authority.roots != nil &&
+		(config.Roots != nil || config.Pin.set || config.Proxy != nil || config.Cleartext) {
+		panic("xhttp: a transport with an Authority trusts by nothing else, takes no proxy and sends nothing " +
+			"in cleartext: Config.Roots, Config.Pin, Config.Proxy and Config.Cleartext must be unset")
+	}
+
+	presents := config.Identity != nil || config.Authority.roots != nil
 
 	stall := config.StallTimeout
 	if stall == 0 {
@@ -99,18 +112,18 @@ func NewTransport(config Config) http.RoundTripper {
 		HTTP2:                 &http.HTTP2Config{SendPingTimeout: pingAfter, PingTimeout: pingTimeout},
 	}
 
-	if config.Identity != nil {
+	if presents {
 		base.DialTLSContext = presenting(config, dial)
 	}
 
 	return &transport{
-		base:       base,
-		pin:        config.Pin,
-		stall:      max(stall, 0),
-		userAgent:  config.UserAgent,
-		cleartext:  config.Cleartext,
-		offline:    config.Offline,
-		identified: config.Identity != nil,
+		base:      base,
+		pin:       config.Pin,
+		stall:     max(stall, 0),
+		userAgent: config.UserAgent,
+		cleartext: config.Cleartext,
+		offline:   config.Offline,
+		presents:  presents,
 	}
 }
 
@@ -120,8 +133,9 @@ func NewTransport(config Config) http.RoundTripper {
 func proxyOf(config Config) func(*http.Request) (*url.URL, error) {
 	// A pinned transport dials its server and nothing else: the one TLS
 	// configuration it has would hold an https proxy to the server's pin.
-	// And one with an Identity would present it to an https proxy.
-	if config.Pin.set || config.Identity != nil {
+	// One with an Identity would present it to an https proxy, and one with
+	// an Authority would hold the proxy to it.
+	if config.Pin.set || config.Identity != nil || config.Authority.roots != nil {
 		return nil
 	}
 
@@ -211,7 +225,7 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		WroteRequest:     awaited.sent,
 	})
 
-	if t.identified {
+	if t.presents {
 		ctx = hinting(ctx, req)
 	}
 
@@ -356,7 +370,8 @@ func (h *handshakes) refused(err error) error {
 // named reports a handshake's failure that has a sentinel of its own, and is
 // no refusal.
 func named(err error) bool {
-	return errors.Is(err, ErrPinMismatch) || errors.Is(err, ErrIdentity) || errors.Is(err, ErrExpired)
+	return errors.Is(err, ErrPinMismatch) || errors.Is(err, ErrAuthorityMismatch) ||
+		errors.Is(err, ErrIdentity) || errors.Is(err, ErrExpired)
 }
 
 func untrusted(err error) bool {

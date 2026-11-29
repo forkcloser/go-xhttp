@@ -22,7 +22,7 @@ client.Transport = retry.NewTransport(client.Transport, retry.Options{Retries: 3
 |---|---|---|
 | Scheme | https only, `ErrCleartext` otherwise | `Config.Cleartext` |
 | Proxy | the environment's; credentials for it over https only, `ErrCleartext` otherwise | `Config.Proxy`, `Config.Cleartext` |
-| Trust | the system's roots | `Config.Roots`; or `Config.Pin`, one server by its certificate's fingerprint and no other host, `ErrPinMismatch` otherwise |
+| Trust | the system's roots | `Config.Roots`; or `Config.Pin`, one server by its certificate's fingerprint and no other host, `ErrPinMismatch` otherwise; or `Config.Authority`, the servers of an authority of your own by the URI in their certificates, `ErrAuthorityMismatch` otherwise |
 | TLS | `HybridOnly`: TLS 1.3, post-quantum hybrid key exchanges only | `Config.TLS`: `Classical`, `Legacy`, for the whole transport |
 | Silent server | a request the server stops taking for a minute, a response that has not begun a minute after the request was sent, or a read of its body that waits a minute for a byte, fails with `ErrStalled` | `Config.StallTimeout`, negative to wait for ever |
 | Redirects | none from https to anything else, under any client; at most 10 under `NewClient` | a client of your own, for another limit |
@@ -60,6 +60,44 @@ that presents another certificate is `ErrPinMismatch`, which holds the
 fingerprint presented. A certificate that is renewed is another certificate,
 and another pin.
 
+## The servers of an authority of your own
+
+Where an authority of your own issues the certificates, a server is known by
+the URI its certificate bears, a SPIFFE ID for one, and by no host name:
+
+```go
+authority := xhttp.NewAuthority(
+	func() *x509.CertPool { return roots.Load() },
+	func(identity *url.URL) error {
+		if identity.String() != "spiffe://example.org/billing" {
+			return fmt.Errorf("%s is not the billing service", identity)
+		}
+
+		return nil
+	},
+)
+
+client := xhttp.NewClient(xhttp.Config{Authority: authority})
+```
+
+- The transport verifies by itself, at every TLS handshake: the chain to the
+  roots the first function returns at that moment, the dates, the usage, and
+  that the certificate bears exactly one URI. Roots that are replaced while
+  the program runs are the ones consulted from then on, and no roots are
+  never the system's.
+- The second function is then asked about that URI, and can only refuse.
+  What the URI means is the program's to say, of the whole of it: its
+  `Path` is decoded, and its scheme, its user and its query are part of it.
+- The host of a request says where the server is, and nothing of who it is.
+- Anything else is `ErrAuthorityMismatch`, with x509's error in its chain
+  when the chain, the dates or the usage are what failed, and the function's
+  when it refused; nothing of the request is sent.
+- Such a transport consults no other root and no pin, takes no proxy, the
+  environment's included, and sends nothing in cleartext.
+- No connection outlives the server's certificate: an exchange under way
+  when it ends fails with `ErrExpired`, and the next request makes a new
+  connection.
+
 ## A certificate of the client's own
 
 A server that asks its clients for a certificate is presented the one
@@ -76,7 +114,8 @@ client := xhttp.NewClient(xhttp.Config{
 
 - The key is the certificate's `PrivateKey`, a `crypto.Signer`: one kept in
   hardware does as well as one in memory.
-- It goes with the system's roots, with `Config.Roots` and with `Config.Pin`.
+- It goes with the system's roots, with `Config.Roots`, with `Config.Pin`
+  and with `Config.Authority`.
 - Such a transport takes no proxy, the environment's included, and sends
   nothing in cleartext.
 - No connection outlives the certificate that was presented on it: an

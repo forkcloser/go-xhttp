@@ -45,6 +45,15 @@ var (
 	// does not hold its key matches the pin, and fails the handshake as
 	// [ErrHandshakeRefused].
 	ErrPinMismatch = errors.New("not the pinned server")
+	// ErrAuthorityMismatch is the error of a transport that has an
+	// [Authority] when the server it meets is not one of that authority's:
+	// its certificate does not chain to the roots the authority has at that
+	// moment, is out of its dates or is not one for authenticating a server,
+	// with x509's error in the chain; or it bears no URI, or more than one;
+	// or the program's own function refused its URI, with that function's
+	// error in the chain. The TLS handshake is not completed, and nothing of
+	// the request is sent.
+	ErrAuthorityMismatch = errors.New("not a server of the authority")
 	// ErrIdentity is the error of a TLS handshake for which the transport
 	// had no certificate of its own to present: [Config.Identity] returned
 	// an error, which is in the chain, or no certificate, or one that
@@ -69,9 +78,10 @@ var (
 	// [ErrHandshakeRefused].
 	ErrIdentityRefused = errors.New("the server refused the client's certificate")
 	// ErrExpired is the error of an exchange on a connection that reached
-	// the end of the certificate it was authenticated with: a transport
-	// that has a [Config.Identity], and no [Pin], closes each connection no
-	// later than the certificate it presented on it expires. The next
-	// request makes a new connection, with the certificate there is then.
+	// the end of a certificate it was authenticated with. A transport that
+	// has a [Config.Identity], and no [Pin], closes each connection no later
+	// than the certificate it presented on it expires; one that has an
+	// [Authority], no later than the server's does. The next request makes
+	// a new connection, with the certificates there are then.
 	ErrExpired = errors.New("the connection's certificate has expired")
 )

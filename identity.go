@@ -17,20 +17,23 @@ import (
 
 type dialer = func(ctx context.Context, network, address string) (net.Conn, error)
 
-// presenter makes the TLS connections of a transport that has an Identity,
-// each under a tls.Config of its own.
+// presenter makes the TLS connections of a transport that has an Identity
+// or an Authority, each under a tls.Config of its own.
 //
 // net/http would make them from one tls.Config, whose GetClientCertificate
-// is not told which connection it is asked for, and a connection must end
-// with the certificate that was presented on it and with no other's. A
-// connection is tied to its handshake here, where both are made. What
-// net/http does for a connection it makes itself is done here for it: the
-// name the server is held to, the protocols offered, the ten seconds a
-// handshake is given, and the trace of one that fails.
+// and VerifyConnection are not told which connection they are asked for,
+// and a connection must end with the certificates it was authenticated with
+// and with no other's. A connection is tied to its handshake here, where
+// both are made. What net/http does for a connection it makes itself is
+// done here for it: the name the server is held to, the protocols offered,
+// the ten seconds a handshake is given, and the trace of one that fails.
 type presenter struct {
+	// Nil for a transport that presents nothing.
 	identity func() (*tls.Certificate, error)
-	dial     dialer
-	shared   *tls.Config
+	// The zero one for a transport whose servers crypto/tls verifies.
+	authority Authority
+	dial      dialer
+	shared    *tls.Config
 	// dated is unset under a Pin, where no date is consulted, the server's
 	// or the client's: a pinned server is known by its key, by a client
 	// whose clock may be wrong.
@@ -38,7 +41,7 @@ type presenter struct {
 }
 
 // presenting is the Transport.DialTLSContext of a transport under config,
-// which has an Identity.
+// which has an Identity or an Authority.
 func presenting(config Config, dial dialer) dialer {
 	shared := tlsConfig(config)
 	// Offered by net/http on the tls.Config it is given, which this one is
@@ -48,7 +51,13 @@ func presenting(config Config, dial dialer) dialer {
 	// would be bound by none, and by one that has been renewed since.
 	shared.SessionTicketsDisabled = true
 
-	return (&presenter{identity: config.Identity, dial: dial, shared: shared, dated: !config.Pin.set}).connect
+	return (&presenter{
+		identity:  config.Identity,
+		authority: config.Authority,
+		dial:      dial,
+		shared:    shared,
+		dated:     !config.Pin.set,
+	}).connect
 }
 
 func (p *presenter) connect(ctx context.Context, network, address string) (net.Conn, error) {
@@ -67,8 +76,26 @@ func (p *presenter) connect(ctx context.Context, network, address string) (net.C
 		own.NextProtos = nil
 	}
 
-	own.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
-		return present(p.identity, conn, p.dated)
+	if p.identity != nil {
+		own.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			return present(p.identity, conn, p.dated)
+		}
+	}
+
+	if p.authority.roots != nil {
+		// The two together and nowhere else: the authority is what verifies,
+		// in place of crypto/tls, which calls VerifyConnection whatever the
+		// other is set to. The tls.Config they are not set on verifies as
+		// any does.
+		own.InsecureSkipVerify = true // #nosec G402 -- VerifyConnection holds every handshake to the authority
+		own.VerifyConnection = func(state tls.ConnectionState) error {
+			refusal := p.authority.verify(state)
+			if refusal == nil {
+				conn.until(state.PeerCertificates[0].NotAfter)
+			}
+
+			return refusal
+		}
 	}
 
 	secured := tls.Client(conn, own)
