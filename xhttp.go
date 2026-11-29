@@ -29,8 +29,10 @@ type Config struct {
 	// the one presented from then on, with no new transport. The key is the
 	// certificate's PrivateKey, a crypto.Signer: one kept in hardware does
 	// as well as one in memory. An error, or no certificate, fails the
-	// handshake with [ErrIdentity]. It is called by several goroutines at
-	// once, one for each connection being made, and is to be safe for that.
+	// handshake with [ErrIdentity]; a server that refuses what it is given
+	// fails the request with [ErrIdentityRefused]. It is called by several
+	// goroutines at once, one for each connection being made, and is to be
+	// safe for that.
 	//
 	// Such a transport takes no proxy, the environment's included, and
 	// NewTransport panics when Proxy or Cleartext is set too. Its

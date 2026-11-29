@@ -56,8 +56,8 @@
 //
 // # Errors
 //
-// A fault the package itself raises wraps one of ten sentinels, each named
-// for what a caller does on it:
+// A fault the package itself raises wraps one of eleven sentinels, each
+// named for what a caller does on it:
 //
 //   - [ErrOffline]: the transport was told to be offline. Nothing was dialed.
 //   - [ErrCleartext]: the request is not https, or its proxy's credentials
@@ -89,6 +89,13 @@
 //   - [ErrIdentity]: the transport had no certificate to present: its
 //     [Config.Identity] failed, with an error that is in the chain, or gave
 //     none. Nothing of the request was sent.
+//   - [ErrIdentityRefused]: the server turned the transport down for its
+//     certificate, the one it presented or the one it did not have. No
+//     retry changes that; another certificate may. A server says no more
+//     than that it refuses, and with TLS 1.3 says it once the handshake is
+//     over for the client, so it is the request that fails with it. A
+//     refusal whose alert does not arrive is not this error: the
+//     sentinel's own doc says when that is.
 //   - [ErrExpired]: the connection reached the end of the certificate the
 //     transport presented on it, in the middle of the exchange. Ask again:
 //     the next connection presents the certificate there is by then.

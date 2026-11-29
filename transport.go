@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -328,9 +329,18 @@ func (h *handshakes) done(_ tls.ConnectionState, err error) {
 // servers with no TLS 1.3, one says so with an alert, and the other answers
 // in TLS 1.2 and it is this side that ends the handshake, with an error that
 // has no type.
+//
+// A server that turns the client down for its certificate is not in it, and
+// is marked for what it is, wherever it says so: in the handshake with TLS
+// 1.2, and after it with TLS 1.3, where the client's side of the handshake
+// is done before the server has read the certificate.
 func (h *handshakes) refused(err error) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+
+	if turnedDown(err) {
+		return fmt.Errorf("%w: %w", ErrIdentityRefused, err)
+	}
 
 	// The handshake's error itself, in err's chain: a connection net/http
 	// makes for a request may fail while the request travels on another,
@@ -353,6 +363,52 @@ func untrusted(err error) bool {
 	_, found := errors.AsType[*tls.CertificateVerificationError](err)
 
 	return found
+}
+
+// The alerts of TLS by which a server refuses a client for its certificate,
+// as Go's server sends them (RFC 8446, section 6.2): the certificate is
+// bad, has expired, is of an authority it does not know, or is missing.
+// The RFC has others a server may refuse one with (unsupported, revoked,
+// unknown, access denied), which no server here has been seen to send.
+const (
+	alertBadCertificate      = 42
+	alertCertificateExpired  = 45
+	alertUnknownCA           = 48
+	alertCertificateRequired = 116
+)
+
+// turnedDown reports an error that is a server's refusal of the client's
+// certificate: one of those alerts, received.
+//
+// crypto/tls gives an alert it received as a *net.OpError of the operation
+// "remote error" around a value of a type it does not export, a uint8 that
+// is the alert's number, and gives no other way to that number: its
+// exported AlertError is QUIC's, and no error is one. The number is read
+// from the value for what it is. Were crypto/tls to change how it holds an
+// alert, nothing would be taken for a refusal that is none: the error
+// would pass as it came, and the tests of a refusal would say so.
+//
+// Not every refusal comes as one. A server that hangs up on its alert may
+// have it lost with the connection, to this client as to any; and
+// net/http's HTTP/2 keeps nothing of what ends a connection before its
+// first request is on its way.
+func turnedDown(err error) bool {
+	failed, found := errors.AsType[*net.OpError](err)
+	if !found || failed.Op != "remote error" || failed.Err == nil {
+		return false
+	}
+
+	alert := reflect.ValueOf(failed.Err)
+	if alert.Kind() != reflect.Uint8 {
+		return false
+	}
+
+	switch alert.Uint() {
+	case alertBadCertificate, alertCertificateExpired, alertUnknownCA, alertCertificateRequired:
+		return true
+	default:
+		return false
+	}
 }
 
 // ofTheNetwork reports a handshake that the connection ended, or time did,

@@ -12,6 +12,16 @@ package xhttp_test
 //   - its error, no certificate and one that cannot be read are ErrIdentity,
 //     which is no ErrHandshakeRefused, with the function's error in the
 //     chain, and the server hears nothing of the request;
+//   - a server that refuses the certificate, or wants one from a transport
+//     that has none, is ErrIdentityRefused and no ErrHandshakeRefused,
+//     whether it says so after the handshake (RFC 8446, 4.4.2.4: the server
+//     MAY "abort the handshake with a bad_certificate alert", and by then
+//     the client's side is done) or within it (TLS 1.2). But a server that
+//     wants a certificate and is given none, with TLS 1.2, which has no
+//     alert for that (RFC 5246, 7.4.6): it is ErrHandshakeRefused. And but
+//     an alert that does not reach the caller: over HTTP/2, net/http keeps
+//     nothing of one that comes before the first request is on its way,
+//     and the error is then its own;
 //   - such a transport takes no proxy, the environment's included, and
 //     panics when it is made with a Proxy or with Cleartext;
 //   - none of its connections outlives the certificate presented on it: an
@@ -93,9 +103,19 @@ func vouching(t *testing.T) (tls.Certificate, *x509.CertPool) {
 }
 
 // client makes a certificate for a client, signed by authority, that ends at
-// expires, and returns it with its serial number as the server prints it.
-func client(t *testing.T, authority tls.Certificate, expires time.Time) (*tls.Certificate, string) {
+// expires, and returns it with its serial number as the server prints it. It
+// is for authenticating a client, unless it is given another usage.
+func client(
+	t *testing.T,
+	authority tls.Certificate,
+	expires time.Time,
+	usage ...x509.ExtKeyUsage,
+) (*tls.Certificate, string) {
 	t.Helper()
+
+	if usage == nil {
+		usage = []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}
+	}
 
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -113,7 +133,7 @@ func client(t *testing.T, authority tls.Certificate, expires time.Time) (*tls.Ce
 		NotBefore:    time.Now().Add(-48 * time.Hour),
 		NotAfter:     expires,
 		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		ExtKeyUsage:  usage,
 	}
 
 	encoded, err := x509.CreateCertificate(rand.Reader, template, authority.Leaf, &key.PublicKey, authority.PrivateKey)
@@ -127,6 +147,45 @@ func client(t *testing.T, authority tls.Certificate, expires time.Time) (*tls.Ce
 	}
 
 	return &tls.Certificate{Certificate: [][]byte{encoded}, PrivateKey: key, Leaf: leaf}, serial.String()
+}
+
+// careful is a listener whose connections the server closes as a careful
+// one does: for writing first, and for good once the client has closed its
+// side. A server that hangs up with what it was sent still unread resets
+// the connection, and the last thing it said, an alert, may be lost with
+// it: what a client makes of a refusal is tested on one that arrives.
+type careful struct{ net.Listener }
+
+func (l careful) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+
+	return &closedWithCare{Conn: conn}, nil
+}
+
+type closedWithCare struct {
+	net.Conn
+
+	once sync.Once
+}
+
+func (c *closedWithCare) Close() error {
+	var err error
+
+	c.once.Do(func() {
+		if half, tcp := c.Conn.(*net.TCPConn); tcp {
+			_ = half.CloseWrite()
+		}
+
+		_ = c.SetReadDeadline(time.Now().Add(time.Second))
+		_, _ = io.Copy(io.Discard, c.Conn)
+
+		err = c.Conn.Close()
+	})
+
+	return err
 }
 
 // tomorrow is when a certificate ends that no test outlasts.
@@ -180,6 +239,7 @@ func demand(
 	}
 
 	server.EnableHTTP2 = major == 2
+	server.Listener = careful{server.Listener}
 	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
 		switch state { //nolint:exhaustive // the two that are counted
 		case http.StateNew:
@@ -444,7 +504,8 @@ func TestAnIdentityThatFails(t *testing.T) {
 				server := demand(t, clients, major, nil, nil)
 
 				_, err := ask(t, xhttp.NewClient(xhttp.Config{Roots: server.roots, Identity: identity}), server.address)
-				if !errors.Is(err, xhttp.ErrIdentity) || errors.Is(err, xhttp.ErrHandshakeRefused) {
+				if !errors.Is(err, xhttp.ErrIdentity) || errors.Is(err, xhttp.ErrHandshakeRefused) ||
+					errors.Is(err, xhttp.ErrIdentityRefused) {
 					t.Errorf("%v, want ErrIdentity and no refusal", err)
 				}
 
@@ -458,6 +519,109 @@ func TestAnIdentityThatFails(t *testing.T) {
 			})
 		})
 	}
+}
+
+// TestAServerThatRefusesTheCertificate: a certificate of an authority the
+// server does not know, one that is not a client's, none where one is
+// wanted, and under a pin one that has ended, are each ErrIdentityRefused, which is no ErrHandshakeRefused,
+// with the server's alert in the chain; over both versions of HTTP, and
+// with TLS 1.2, where the server says so within the handshake.
+func TestAServerThatRefusesTheCertificate(t *testing.T) {
+	t.Parallel()
+
+	authority, clients := vouching(t)
+	stranger, _ := vouching(t)
+	unknown, _ := client(t, stranger, tomorrow())
+	ended, _ := client(t, authority, time.Now().Add(-24*time.Hour))
+	// A certificate for a server, which no server takes of a client.
+	misused, _ := client(t, authority, tomorrow(), x509.ExtKeyUsageServerAuth)
+
+	alerted := func(err error) bool {
+		alert, found := errors.AsType[*net.OpError](err)
+
+		return found && alert.Op == "remote error"
+	}
+
+	refused := func(t *testing.T, major int, name string, err error) {
+		t.Helper()
+
+		// net/http's HTTP/2 keeps nothing of an alert that comes before the
+		// first request is on its way: the error is then its own, with no
+		// alert in it, and no refusal of a handshake for all that.
+		if major == 2 && !alerted(err) {
+			if err == nil || errors.Is(err, xhttp.ErrHandshakeRefused) || errors.Is(err, xhttp.ErrIdentityRefused) {
+				t.Errorf("%s, over HTTP/2 with no alert: %v, want net/http's own error", name, err)
+			}
+
+			return
+		}
+
+		if !errors.Is(err, xhttp.ErrIdentityRefused) || errors.Is(err, xhttp.ErrHandshakeRefused) || !alerted(err) {
+			t.Errorf("%s: %v, want ErrIdentityRefused with the server's alert, and no ErrHandshakeRefused", name, err)
+		}
+	}
+
+	eachVersion(t, func(t *testing.T, major int) {
+		t.Helper()
+
+		server := demand(t, clients, major, nil, nil)
+
+		_, err := ask(t, xhttp.NewClient(xhttp.Config{Roots: server.roots, Identity: always(unknown)}), server.address)
+		refused(t, major, "a certificate of an authority the server does not know", err)
+
+		_, err = ask(t, xhttp.NewClient(xhttp.Config{Roots: server.roots, Identity: always(misused)}), server.address)
+		refused(t, major, "a certificate that is not a client's", err)
+
+		_, err = ask(t, xhttp.NewClient(xhttp.Config{Roots: server.roots}), server.address)
+		refused(t, major, "no certificate, from a transport that has no Identity", err)
+
+		// Under a pin the transport presents a certificate whatever its
+		// dates, and it is the server that says it has ended.
+		certificate, fingerprint := device(t, nil)
+
+		pinnedServer := httptest.NewUnstartedServer(http.HandlerFunc(ok))
+		pinnedServer.TLS = &tls.Config{
+			Certificates: []tls.Certificate{certificate},
+			ClientAuth:   tls.RequireAndVerifyClientCert,
+			ClientCAs:    clients,
+			MinVersion:   tls.VersionTLS13,
+		}
+		pinnedServer.EnableHTTP2 = major == 2
+		pinnedServer.Listener = careful{pinnedServer.Listener}
+		pinnedServer.StartTLS()
+		t.Cleanup(pinnedServer.Close)
+
+		pin := pinned(t, strings.TrimPrefix(pinnedServer.URL, "https://"), fingerprint)
+
+		_, err = ask(t, xhttp.NewClient(xhttp.Config{Pin: pin, Identity: always(ended)}), pinnedServer.URL)
+		refused(t, major, "a certificate that has ended, to a pinned server that reads its dates", err)
+
+		if heard := server.requests.Load(); heard != 0 {
+			t.Errorf("the server heard %d requests of clients it refused", heard)
+		}
+	})
+
+	t.Run("TLS 1.2", func(t *testing.T) {
+		t.Parallel()
+
+		server := demand(t, clients, 1, func(config *tls.Config) {
+			config.MinVersion, config.MaxVersion = tls.VersionTLS12, tls.VersionTLS12
+		}, nil)
+
+		with := xhttp.Config{TLS: xhttp.Legacy, Roots: server.roots, Identity: always(unknown)}
+
+		_, err := ask(t, xhttp.NewClient(with), server.address)
+		refused(t, 1, "a certificate of an authority the server does not know, within the handshake", err)
+
+		// TLS 1.2 has no alert for a certificate that is missing (RFC 5246,
+		// 7.4.6: the server "MAY respond with a fatal handshake_failure
+		// alert"): the server says what it says of any handshake it
+		// refuses, and that is all a client can make of it.
+		_, err = ask(t, xhttp.NewClient(xhttp.Config{TLS: xhttp.Legacy, Roots: server.roots}), server.address)
+		if !errors.Is(err, xhttp.ErrHandshakeRefused) || errors.Is(err, xhttp.ErrIdentityRefused) {
+			t.Errorf("no certificate, with TLS 1.2: %v, want ErrHandshakeRefused and no ErrIdentityRefused", err)
+		}
+	})
 }
 
 // TestAnIdentityExcludesAProxyAndCleartext: with an Identity, a Proxy and
@@ -684,7 +848,8 @@ func TestACertificateThatHasEndedIsNotPresented(t *testing.T) {
 	server := demand(t, clients, 1, nil, nil)
 
 	_, err := ask(t, xhttp.NewClient(xhttp.Config{Roots: server.roots, Identity: always(ended)}), server.address)
-	if !errors.Is(err, xhttp.ErrExpired) || errors.Is(err, xhttp.ErrHandshakeRefused) {
+	if !errors.Is(err, xhttp.ErrExpired) || errors.Is(err, xhttp.ErrHandshakeRefused) ||
+		errors.Is(err, xhttp.ErrIdentityRefused) {
 		t.Errorf("%v, want ErrExpired and no refusal", err)
 	}
 
