@@ -82,9 +82,11 @@ client := xhttp.NewClient(xhttp.Config{Authority: authority})
 
 - The transport verifies by itself, at every TLS handshake: the chain to the
   roots the first function returns at that moment, the dates, the usage, and
-  that the certificate bears exactly one URI. Roots that are replaced while
-  the program runs are the ones consulted from then on, and no roots are
-  never the system's.
+  that the certificate bears exactly one URI, spelled as it reads back. One
+  that `net/url` would write otherwise, with a `#` that nothing follows or a
+  scheme in capitals, is refused, so that no two spellings pass for one.
+  Roots that are replaced while the program runs are the ones consulted from
+  then on, and no roots are never the system's.
 - The second function is then asked about that URI, and can only refuse.
   What the URI means is the program's to say, of the whole of it: its
   `Path` is decoded, and its scheme, its user and its query are part of it.

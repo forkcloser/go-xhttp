@@ -49,7 +49,8 @@ var (
 	// [Authority] when the server it meets is not one of that authority's:
 	// its certificate does not chain to the roots the authority has at that
 	// moment, is out of its dates or is not one for authenticating a server,
-	// with x509's error in the chain; or it bears no URI, or more than one;
+	// with x509's error in the chain; or it bears no URI, or more than one,
+	// or one that does not read back as the certificate writes it;
 	// or the program's own function refused its URI, with that function's
 	// error in the chain. The TLS handshake is not completed, and nothing of
 	// the request is sent.

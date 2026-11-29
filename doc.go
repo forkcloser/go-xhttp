@@ -96,9 +96,10 @@
 //   - [ErrAuthorityMismatch]: what a transport that has an [Authority] met
 //     is not a server of that authority: its certificate does not chain to
 //     the authority's roots of the moment, is out of its dates, or bears a
-//     URI the program refuses, or none, or several. The chain has x509's
-//     error when x509 refused, and the program's own when the program did;
-//     nothing was sent over that connection.
+//     URI the program refuses, or none, or several, or one that does not
+//     read back as it is written. The chain has x509's error when x509
+//     refused, and the program's own when the program did; nothing was sent
+//     over that connection.
 //   - [ErrIdentity]: the transport had no certificate to present: its
 //     [Config.Identity] failed, with an error that is in the chain, or gave
 //     none. Nothing of the request was sent.

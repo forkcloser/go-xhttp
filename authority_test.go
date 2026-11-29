@@ -16,6 +16,10 @@ package xhttp_test
 //     vouches for no server;
 //   - the second function is handed the URI of a certificate that passed
 //     all the rest, and of no other;
+//   - a URI that does not read back as the certificate writes it (net/url
+//     keeps no "#" that nothing follows, writes a scheme in lower case and
+//     escapes a space) is refused before the function is asked: what it is
+//     asked about is the certificate's URI to the byte;
 //   - anything else is ErrAuthorityMismatch, which is no ErrHandshakeRefused,
 //     has x509's error or the function's in its chain, and comes before
 //     anything of the request is sent (crypto/tls, VerifyConnection: "If it
@@ -38,6 +42,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/pem"
 	"errors"
 	"io"
@@ -430,6 +435,73 @@ func TestAURITheProgramRefuses(t *testing.T) {
 
 	if heard := server.requests.Load(); heard != 0 {
 		t.Errorf("the server heard %d requests", heard)
+	}
+}
+
+// spelling is the names of a certificate, written by hand: one URI, as it is
+// given. A template's own URIs are written as net/url writes them.
+func spelling(t *testing.T, written string) pkix.Extension {
+	t.Helper()
+
+	names, err := asn1.Marshal([]asn1.RawValue{{Class: asn1.ClassContextSpecific, Tag: 6, Bytes: []byte(written)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return pkix.Extension{Id: asn1.ObjectIdentifier{2, 5, 29, 17}, Value: names}
+}
+
+// TestAURIThatDoesNotReadBackAsItIsWritten: two spellings that read alike
+// are not both the certificate's. One that net/url does not keep is
+// ErrAuthorityMismatch before the program is asked, so that it is never
+// asked about a URI another certificate could spell otherwise; the spelling
+// that reads back, written the same way, is the server's.
+func TestAURIThatDoesNotReadBackAsItIsWritten(t *testing.T) {
+	t.Parallel()
+
+	authority, roots := vouching(t)
+
+	for name, spelled := range map[string]struct {
+		written string
+		kept    bool
+	}{
+		"as it reads":                 {written: billing, kept: true},
+		"a # that nothing follows":    {written: billing + "#"},
+		"a scheme in capitals":        {written: "SPIFFE://example.org/billing"},
+		"a space that is not escaped": {written: "spiffe://example.org/bill ing"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			server := serve(t, issued(t, authority, func(template *x509.Certificate) {
+				template.URIs = nil
+				template.ExtraExtensions = []pkix.Extension{spelling(t, spelled.written)}
+			}), 1, nil, nil)
+
+			var asked atomic.Int32
+
+			through := xhttp.NewClient(xhttp.Config{Authority: under(roots, func(*url.URL) error {
+				asked.Add(1)
+
+				return nil
+			})})
+
+			_, err := ask(t, through, server.address)
+
+			if spelled.kept {
+				if err != nil || asked.Load() != 1 {
+					t.Errorf("%v, the program asked %d times; want an answer, and the program asked once",
+						err, asked.Load())
+				}
+
+				return
+			}
+
+			if !mismatched(err) || asked.Load() != 0 || server.requests.Load() != 0 {
+				t.Errorf("%v, the program asked %d times, %d requests heard; want ErrAuthorityMismatch and neither",
+					err, asked.Load(), server.requests.Load())
+			}
+		})
 	}
 }
 
