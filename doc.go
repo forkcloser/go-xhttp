@@ -36,6 +36,18 @@
 // takes no proxy, and sends no request to another host. That is for a server
 // no authority vouches for, a device with a certificate of its own making.
 //
+// A transport given an identity ([Config.Identity]) presents a certificate
+// of its own to a server that asks for one: the one the program has at each
+// handshake, so that a certificate renewed while the program runs is
+// presented from then on. It goes with the system's roots, with
+// [Config.Roots] and with a [Pin]. Such a transport takes no proxy, and none
+// of its connections outlives the certificate it presented on it, but under
+// a Pin, where no date is consulted: an exchange that is under way when the
+// certificate ends fails with [ErrExpired], and the next one makes a new
+// connection. A request that asks for a websocket is made over HTTP/1.1,
+// as under any transport, and so is one that names the websocket in its
+// Upgrade header alone.
+//
 // A transport carries no request that a redirect leads to from https to
 // anything else, whatever client follows the redirect, and a client from
 // [NewClient] follows at most ten: both are [ErrRedirect]. [Authorize] adds a
@@ -44,7 +56,7 @@
 //
 // # Errors
 //
-// A fault the package itself raises wraps one of eight sentinels, each named
+// A fault the package itself raises wraps one of ten sentinels, each named
 // for what a caller does on it:
 //
 //   - [ErrOffline]: the transport was told to be offline. Nothing was dialed.
@@ -74,6 +86,12 @@
 //     that was presented; nothing was sent over that connection. That
 //     something stands between is not always this error: see
 //     [ErrHandshakeRefused].
+//   - [ErrIdentity]: the transport had no certificate to present: its
+//     [Config.Identity] failed, with an error that is in the chain, or gave
+//     none. Nothing of the request was sent.
+//   - [ErrExpired]: the connection reached the end of the certificate the
+//     transport presented on it, in the middle of the exchange. Ask again:
+//     the next connection presents the certificate there is by then.
 //
 // Every other error is the standard library's and passes through unchanged.
 //

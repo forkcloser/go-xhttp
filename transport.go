@@ -44,6 +44,9 @@ type transport struct {
 	userAgent string
 	cleartext bool
 	offline   bool
+	// identified is set for a transport that has an Identity, whose TLS
+	// connections it makes itself (presenting).
+	identified bool
 }
 
 // NewTransport returns a transport under config, with a connection pool of
@@ -59,6 +62,13 @@ func NewTransport(config Config) http.RoundTripper {
 			"Config.Roots, Config.Proxy and Config.Cleartext must be unset")
 	}
 
+	// And so does one that says both of these: a proxy over https would be
+	// presented the certificate, and a cleartext connection presents none.
+	if config.Identity != nil && (config.Proxy != nil || config.Cleartext) {
+		panic("xhttp: a transport with an Identity takes no proxy and sends nothing in cleartext: " +
+			"Config.Proxy and Config.Cleartext must be unset")
+	}
+
 	stall := config.StallTimeout
 	if stall == 0 {
 		stall = stallTimeout
@@ -71,26 +81,35 @@ func NewTransport(config Config) http.RoundTripper {
 		toProxy = http.Header{"User-Agent": {config.UserAgent}}
 	}
 
+	dial := (&net.Dialer{Timeout: dialTimeout, KeepAlive: dialKeepAlive}).DialContext
+
+	base := &http.Transport{
+		Proxy:                 proxyOf(config),
+		ProxyConnectHeader:    toProxy,
+		DialContext:           dial,
+		ForceAttemptHTTP2:     true,
+		TLSClientConfig:       tlsConfig(config),
+		TLSHandshakeTimeout:   tlsHandshakeTimeout,
+		IdleConnTimeout:       idleConnTimeout,
+		ExpectContinueTimeout: expectContinueTimeout,
+		MaxIdleConns:          maxIdleConns,
+		MaxIdleConnsPerHost:   maxIdleConnsPerHost,
+		MaxConnsPerHost:       maxConnsPerHost,
+		HTTP2:                 &http.HTTP2Config{SendPingTimeout: pingAfter, PingTimeout: pingTimeout},
+	}
+
+	if config.Identity != nil {
+		base.DialTLSContext = presenting(config, dial)
+	}
+
 	return &transport{
-		base: &http.Transport{
-			Proxy:                 proxyOf(config),
-			ProxyConnectHeader:    toProxy,
-			DialContext:           (&net.Dialer{Timeout: dialTimeout, KeepAlive: dialKeepAlive}).DialContext,
-			ForceAttemptHTTP2:     true,
-			TLSClientConfig:       tlsConfig(config),
-			TLSHandshakeTimeout:   tlsHandshakeTimeout,
-			IdleConnTimeout:       idleConnTimeout,
-			ExpectContinueTimeout: expectContinueTimeout,
-			MaxIdleConns:          maxIdleConns,
-			MaxIdleConnsPerHost:   maxIdleConnsPerHost,
-			MaxConnsPerHost:       maxConnsPerHost,
-			HTTP2:                 &http.HTTP2Config{SendPingTimeout: pingAfter, PingTimeout: pingTimeout},
-		},
-		pin:       config.Pin,
-		stall:     max(stall, 0),
-		userAgent: config.UserAgent,
-		cleartext: config.Cleartext,
-		offline:   config.Offline,
+		base:       base,
+		pin:        config.Pin,
+		stall:      max(stall, 0),
+		userAgent:  config.UserAgent,
+		cleartext:  config.Cleartext,
+		offline:    config.Offline,
+		identified: config.Identity != nil,
 	}
 }
 
@@ -100,7 +119,8 @@ func NewTransport(config Config) http.RoundTripper {
 func proxyOf(config Config) func(*http.Request) (*url.URL, error) {
 	// A pinned transport dials its server and nothing else: the one TLS
 	// configuration it has would hold an https proxy to the server's pin.
-	if config.Pin.set {
+	// And one with an Identity would present it to an https proxy.
+	if config.Pin.set || config.Identity != nil {
 		return nil
 	}
 
@@ -189,6 +209,10 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		TLSHandshakeDone: shaken.done,
 		WroteRequest:     awaited.sent,
 	})
+
+	if t.identified {
+		ctx = hinting(ctx, req)
+	}
 
 	resp, err := t.base.RoundTrip(t.outgoing(ctx, req, awaited))
 
@@ -312,11 +336,17 @@ func (h *handshakes) refused(err error) error {
 	// makes for a request may fail while the request travels on another,
 	// and ends in an error that is not the handshake's. No error has the
 	// nil of a handshake that worked in its chain.
-	if errors.Is(err, h.last) && !untrusted(h.last) && !ofTheNetwork(h.last) && !errors.Is(h.last, ErrPinMismatch) {
+	if errors.Is(err, h.last) && !untrusted(h.last) && !ofTheNetwork(h.last) && !named(h.last) {
 		return fmt.Errorf("%w: %w", ErrHandshakeRefused, err)
 	}
 
 	return err
+}
+
+// named reports a handshake's failure that has a sentinel of its own, and is
+// no refusal.
+func named(err error) bool {
+	return errors.Is(err, ErrPinMismatch) || errors.Is(err, ErrIdentity) || errors.Is(err, ErrExpired)
 }
 
 func untrusted(err error) bool {

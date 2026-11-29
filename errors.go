@@ -45,4 +45,15 @@ var (
 	// does not hold its key matches the pin, and fails the handshake as
 	// [ErrHandshakeRefused].
 	ErrPinMismatch = errors.New("not the pinned server")
+	// ErrIdentity is the error of a TLS handshake for which the transport
+	// had no certificate of its own to present: [Config.Identity] returned
+	// an error, which is in the chain, or no certificate, or one that
+	// cannot be read. The server asked for one, and was given none.
+	ErrIdentity = errors.New("no certificate to present")
+	// ErrExpired is the error of an exchange on a connection that reached
+	// the end of the certificate it was authenticated with: a transport
+	// that has a [Config.Identity], and no [Pin], closes each connection no
+	// later than the certificate it presented on it expires. The next
+	// request makes a new connection, with the certificate there is then.
+	ErrExpired = errors.New("the connection's certificate has expired")
 )

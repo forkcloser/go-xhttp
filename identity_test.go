@@ -1,0 +1,844 @@
+package xhttp_test
+
+// The identity's contract, from xhttp's docs and from crypto/tls's for what
+// a client presents (https://pkg.go.dev/crypto/tls#Config):
+//   - a transport that has an Identity presents the certificate it returns
+//     to a server that asks for one (crypto/tls, GetClientCertificate: "is
+//     called when a server requests a certificate from a client"), over
+//     HTTP/1 and HTTP/2, with the system's roots, with Roots and with a Pin;
+//   - the function is called at every handshake: a certificate that changed
+//     is the one the next connection presents, and a connection that is
+//     kept is asked nothing;
+//   - its error, no certificate and one that cannot be read are ErrIdentity,
+//     which is no ErrHandshakeRefused, with the function's error in the
+//     chain, and the server hears nothing of the request;
+//   - such a transport takes no proxy, the environment's included, and
+//     panics when it is made with a Proxy or with Cleartext;
+//   - none of its connections outlives the certificate presented on it: an
+//     exchange under way when the certificate ends fails with ErrExpired,
+//     which is no ErrStalled, and the next request makes a connection and
+//     asks the function again. A certificate that has ended already is
+//     ErrExpired too, before the server has it. Under a Pin no date is
+//     consulted, the client's own included;
+//   - what holds of any transport holds of this one: Response.TLS, a pin
+//     that does not match, a handshake that is refused or never answered, a
+//     trace of the handshake, and a request for a websocket made over
+//     HTTP/1.1 to a server that would speak HTTP/2.
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/hex"
+	"errors"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httptrace"
+	"net/url"
+	"os"
+	"os/exec"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/forkcloser/go-xhttp"
+)
+
+var errNoKey = errors.New("the key is not there")
+
+// vouching makes an authority that signs the certificates of clients, and
+// the pool that trusts it.
+func vouching(t *testing.T) (tls.Certificate, *x509.CertPool) {
+	t.Helper()
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	template := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "an authority of clients"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+
+	encoded, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	leaf, err := x509.ParseCertificate(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pool := x509.NewCertPool()
+	pool.AddCert(leaf)
+
+	return tls.Certificate{Certificate: [][]byte{encoded}, PrivateKey: key, Leaf: leaf}, pool
+}
+
+// client makes a certificate for a client, signed by authority, that ends at
+// expires, and returns it with its serial number as the server prints it.
+func client(t *testing.T, authority tls.Certificate, expires time.Time) (*tls.Certificate, string) {
+	t.Helper()
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	serial, err := rand.Int(rand.Reader, big.NewInt(1<<62))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	template := &x509.Certificate{
+		SerialNumber: serial,
+		Subject:      pkix.Name{CommonName: "a client"},
+		NotBefore:    time.Now().Add(-48 * time.Hour),
+		NotAfter:     expires,
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}
+
+	encoded, err := x509.CreateCertificate(rand.Reader, template, authority.Leaf, &key.PublicKey, authority.PrivateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	leaf, err := x509.ParseCertificate(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return &tls.Certificate{Certificate: [][]byte{encoded}, PrivateKey: key, Leaf: leaf}, serial.String()
+}
+
+// tomorrow is when a certificate ends that no test outlasts.
+func tomorrow() time.Time { return time.Now().Add(24 * time.Hour) }
+
+// demanding is a server that asks its clients for a certificate.
+type demanding struct {
+	address string
+	roots   *x509.CertPool
+
+	// connections is how many it accepted, gone how many of them have
+	// ended, and requests how many it heard.
+	connections, gone, requests atomic.Int32
+}
+
+// demand starts a server that completes a handshake only with a client whose
+// certificate an authority of clients signed, and answers each request with
+// the serial number of that certificate. It speaks HTTP/2 when major is 2,
+// and what configure makes of its TLS.
+func demand(
+	t *testing.T,
+	clients *x509.CertPool,
+	major int,
+	configure func(*tls.Config),
+	handler http.HandlerFunc,
+) *demanding {
+	t.Helper()
+
+	made := &demanding{}
+
+	if handler == nil {
+		handler = func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, r.TLS.PeerCertificates[0].SerialNumber.String())
+		}
+	}
+
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		made.requests.Add(1)
+
+		handler(w, r)
+	}))
+
+	server.TLS = &tls.Config{
+		ClientAuth: tls.RequireAndVerifyClientCert,
+		ClientCAs:  clients,
+		MinVersion: tls.VersionTLS13,
+	}
+
+	if configure != nil {
+		configure(server.TLS)
+	}
+
+	server.EnableHTTP2 = major == 2
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		switch state { //nolint:exhaustive // the two that are counted
+		case http.StateNew:
+			made.connections.Add(1)
+		case http.StateClosed:
+			made.gone.Add(1)
+		}
+	}
+
+	server.StartTLS()
+	t.Cleanup(server.Close)
+
+	made.address = server.URL
+	made.roots = x509.NewCertPool()
+	made.roots.AddCert(server.Certificate())
+
+	return made
+}
+
+// answer is a response read to its end.
+type answer struct {
+	status, major int
+	body          string
+	state         *tls.ConnectionState
+}
+
+// ask makes one request and reads its response.
+func ask(t *testing.T, through *http.Client, address string, headers ...string) (answer, error) {
+	t.Helper()
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, address, http.NoBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for at := 0; at+1 < len(headers); at += 2 {
+		req.Header.Set(headers[at], headers[at+1])
+	}
+
+	resp, err := through.Do(req)
+	if err != nil {
+		return answer{}, err
+	}
+
+	defer func() { _ = resp.Body.Close() }()
+
+	body, err := io.ReadAll(resp.Body)
+
+	return answer{status: resp.StatusCode, major: resp.ProtoMajor, body: string(body), state: resp.TLS}, err
+}
+
+// always is an Identity that has one certificate.
+func always(certificate *tls.Certificate) func() (*tls.Certificate, error) {
+	return func() (*tls.Certificate, error) { return certificate, nil }
+}
+
+// eachVersion runs run for HTTP/1 and for HTTP/2.
+func eachVersion(t *testing.T, run func(t *testing.T, major int)) {
+	t.Helper()
+
+	for name, major := range map[string]int{"HTTP/1": 1, "HTTP/2": 2} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			run(t, major)
+		})
+	}
+}
+
+// TestAnIdentityIsPresented: the server sees the certificate the function
+// returned, over the version of HTTP it speaks, and the response says what
+// the connection was made with.
+func TestAnIdentityIsPresented(t *testing.T) {
+	t.Parallel()
+
+	authority, clients := vouching(t)
+	certificate, serial := client(t, authority, tomorrow())
+
+	eachVersion(t, func(t *testing.T, major int) {
+		t.Helper()
+
+		server := demand(t, clients, major, nil, nil)
+
+		got, err := ask(
+			t,
+			xhttp.NewClient(xhttp.Config{Roots: server.roots, Identity: always(certificate)}),
+			server.address,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if got.status != http.StatusOK || got.body != serial {
+			t.Errorf("the server answered %d and saw the certificate %q, want 200 and %s", got.status, got.body, serial)
+		}
+
+		if got.major != major {
+			t.Errorf("the response came over HTTP/%d, want HTTP/%d", got.major, major)
+		}
+
+		if got.state == nil || len(got.state.PeerCertificates) == 0 || got.state.Version != tls.VersionTLS13 {
+			t.Errorf(
+				"Response.TLS = %+v, want the state of a TLS 1.3 connection with the server's certificate",
+				got.state,
+			)
+		}
+	})
+}
+
+// TestAnIdentityIsAskedAtEveryHandshake: once for a connection, whatever
+// the requests it carries, and again for the next one, which presents the
+// certificate there is by then.
+func TestAnIdentityIsAskedAtEveryHandshake(t *testing.T) {
+	t.Parallel()
+
+	authority, clients := vouching(t)
+	first, firstSerial := client(t, authority, tomorrow())
+	renewed, renewedSerial := client(t, authority, tomorrow())
+
+	eachVersion(t, func(t *testing.T, major int) {
+		t.Helper()
+
+		server := demand(t, clients, major, nil, nil)
+
+		var (
+			current atomic.Pointer[tls.Certificate]
+			times   atomic.Int32
+		)
+
+		current.Store(first)
+
+		through := xhttp.NewClient(xhttp.Config{
+			Roots: server.roots,
+			Identity: func() (*tls.Certificate, error) {
+				times.Add(1)
+
+				return current.Load(), nil
+			},
+		})
+
+		for range 2 {
+			if got, err := ask(t, through, server.address); err != nil || got.body != firstSerial {
+				t.Fatalf("the server saw %q, %v; want the first certificate, %s", got.body, err, firstSerial)
+			}
+		}
+
+		if times.Load() != 1 || server.connections.Load() != 1 {
+			t.Fatalf("two requests: the function was asked %d times for %d connections, want 1 and 1",
+				times.Load(), server.connections.Load())
+		}
+
+		current.Store(renewed)
+
+		// Until the connection has gone: over HTTP/2 one is idle a moment
+		// after its last response was read, and not at once.
+		for deadline := time.Now().Add(10 * time.Second); server.gone.Load() == 0; time.Sleep(time.Millisecond) {
+			through.CloseIdleConnections()
+
+			if time.Now().After(deadline) {
+				t.Fatal("the connection of the first two requests was never closed")
+			}
+		}
+
+		if got, err := ask(t, through, server.address); err != nil || got.body != renewedSerial {
+			t.Fatalf("on a new connection the server saw %q, %v; want the renewed certificate, %s",
+				got.body, err, renewedSerial)
+		}
+
+		if times.Load() != 2 || server.connections.Load() != 2 {
+			t.Errorf("a third request, on a new connection: asked %d times for %d connections, want 2 and 2",
+				times.Load(), server.connections.Load())
+		}
+	})
+}
+
+// TestAnIdentityGoesWithAPin: a server known by its certificate alone is
+// presented the client's, and no date is consulted there, the client's
+// certificate's no more than the server's: one that ended yesterday is
+// presented, and its connection kept.
+func TestAnIdentityGoesWithAPin(t *testing.T) {
+	t.Parallel()
+
+	authority, _ := vouching(t)
+	ended, serial := client(t, authority, time.Now().Add(-24*time.Hour))
+
+	eachVersion(t, func(t *testing.T, major int) {
+		t.Helper()
+
+		certificate, fingerprint := device(t, nil)
+
+		var connections atomic.Int32
+
+		server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, r.TLS.PeerCertificates[0].SerialNumber.String())
+		}))
+		server.TLS = &tls.Config{
+			Certificates: []tls.Certificate{certificate},
+			// Any certificate, as a server that knows its clients by their
+			// keys asks for one.
+			ClientAuth: tls.RequireAnyClientCert,
+			MinVersion: tls.VersionTLS13,
+		}
+		server.EnableHTTP2 = major == 2
+		server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+			if state == http.StateNew {
+				connections.Add(1)
+			}
+		}
+		server.StartTLS()
+		t.Cleanup(server.Close)
+
+		host := strings.TrimPrefix(server.URL, "https://")
+		through := xhttp.NewClient(xhttp.Config{Pin: pinned(t, host, fingerprint), Identity: always(ended)})
+
+		for range 2 {
+			got, err := ask(t, through, server.URL)
+			if err != nil || got.body != serial || got.major != major {
+				t.Fatalf("a pinned server that asks for a certificate saw %q over HTTP/%d, %v; want %s over HTTP/%d",
+					got.body, got.major, err, serial, major)
+			}
+		}
+
+		if connections.Load() != 1 {
+			t.Errorf("two requests made %d connections under a certificate that has ended, want the 1 a pin keeps",
+				connections.Load())
+		}
+
+		// The pin is still what the server is held to.
+		other := sha256.Sum256([]byte("another certificate"))
+
+		mismatched := xhttp.NewClient(xhttp.Config{
+			Pin:      pinned(t, host, hex.EncodeToString(other[:])),
+			Identity: always(ended),
+		})
+
+		if _, err := ask(t, mismatched, server.URL); !errors.Is(err, xhttp.ErrPinMismatch) {
+			t.Errorf("another certificate than the pinned one, with an Identity: %v, want ErrPinMismatch", err)
+		}
+	})
+}
+
+// TestAnIdentityThatFails: the function's error, no certificate, and one
+// that cannot be read are each ErrIdentity and no refusal of the server's,
+// and the server hears no request.
+func TestAnIdentityThatFails(t *testing.T) {
+	t.Parallel()
+
+	_, clients := vouching(t)
+
+	for name, identity := range map[string]func() (*tls.Certificate, error){
+		"an error":               func() (*tls.Certificate, error) { return nil, errNoKey },
+		"no certificate":         func() (*tls.Certificate, error) { return nil, nil }, //nolint:nilnil // the case
+		"an empty certificate":   always(&tls.Certificate{}),
+		"what is no certificate": always(&tls.Certificate{Certificate: [][]byte{[]byte("no certificate")}}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			eachVersion(t, func(t *testing.T, major int) {
+				t.Helper()
+
+				server := demand(t, clients, major, nil, nil)
+
+				_, err := ask(t, xhttp.NewClient(xhttp.Config{Roots: server.roots, Identity: identity}), server.address)
+				if !errors.Is(err, xhttp.ErrIdentity) || errors.Is(err, xhttp.ErrHandshakeRefused) {
+					t.Errorf("%v, want ErrIdentity and no refusal", err)
+				}
+
+				if name == "an error" && !errors.Is(err, errNoKey) {
+					t.Errorf("the function's own error is not in the chain of %v", err)
+				}
+
+				if heard := server.requests.Load(); heard != 0 {
+					t.Errorf("the server heard %d requests", heard)
+				}
+			})
+		})
+	}
+}
+
+// TestAnIdentityExcludesAProxyAndCleartext: with an Identity, a Proxy and
+// Cleartext each panic when the transport is made; Roots, a Pin and the
+// rest do not.
+func TestAnIdentityExcludesAProxyAndCleartext(t *testing.T) {
+	t.Parallel()
+
+	panics := func(config xhttp.Config) (panicked bool) {
+		defer func() { panicked = recover() != nil }()
+
+		xhttp.NewTransport(config)
+
+		return false
+	}
+
+	identity := always(&tls.Certificate{})
+
+	for name, with := range map[string]func(*xhttp.Config){
+		"a Proxy":   func(config *xhttp.Config) { config.Proxy = http.ProxyFromEnvironment },
+		"Cleartext": func(config *xhttp.Config) { config.Cleartext = true },
+	} {
+		excluded := xhttp.Config{Identity: identity}
+		with(&excluded)
+
+		if !panics(excluded) {
+			t.Errorf("an Identity with %s: NewTransport did not panic", name)
+		}
+	}
+
+	pin := pinned(t, "device.test", strings.Repeat("ab", sha256.Size))
+
+	for name, config := range map[string]xhttp.Config{
+		"alone":      {Identity: identity},
+		"with Roots": {Identity: identity, Roots: x509.NewCertPool()},
+		"with a Pin": {Identity: identity, Pin: pin},
+		"with the rest": {
+			Identity: identity, TLS: xhttp.Legacy, UserAgent: "contract/1", StallTimeout: -1, Offline: true,
+		},
+	} {
+		if panics(config) {
+			t.Errorf("an Identity %s: NewTransport panicked", name)
+		}
+	}
+}
+
+// TestATransportWithAnIdentityTakesNoProxy: the environment's proxy is not
+// asked. As for a pinned transport, the request is made by this test binary
+// run again, with an environment of its own, for an address where nothing
+// answers.
+func TestATransportWithAnIdentityTakesNoProxy(t *testing.T) {
+	t.Parallel()
+
+	const target = "XHTTP_TEST_IDENTIFIED"
+
+	if server := os.Getenv(target); server != "" {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+
+		through := xhttp.NewClient(xhttp.Config{Identity: always(&tls.Certificate{})})
+
+		if _, err := get(ctx, t, through, (&url.URL{Scheme: "https", Host: server}).String()); err == nil {
+			t.Error("a request for an address where nothing answers was answered")
+		}
+
+		return
+	}
+
+	proxy := proxying(t, false)
+
+	again := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestATransportWithAnIdentityTakesNoProxy$")
+
+	again.Env = append(os.Environ(),
+		"HTTPS_PROXY="+proxy.server.URL, "https_proxy="+proxy.server.URL,
+		"NO_PROXY=", "no_proxy=",
+		target+"=192.0.2.1",
+	)
+
+	if output, err := again.CombinedOutput(); err != nil {
+		t.Fatalf("the second run: %v\n%s", err, output)
+	}
+
+	if seen := proxy.took(); len(seen) != 0 {
+		t.Errorf("the proxy the environment names was asked %+v by a transport with an Identity", seen)
+	}
+}
+
+// soon is when a certificate ends that a test waits out. A certificate's
+// dates are whole seconds: this one ends between one and two seconds from
+// now.
+func soon() time.Time { return time.Now().Add(2 * time.Second) }
+
+// TestAConnectionEndsWithItsCertificate: a connection that is kept ends
+// when the certificate presented on it does, and the next request makes a
+// new one, with the certificate there is by then.
+func TestAConnectionEndsWithItsCertificate(t *testing.T) {
+	t.Parallel()
+
+	authority, clients := vouching(t)
+
+	eachVersion(t, func(t *testing.T, major int) {
+		t.Helper()
+
+		// A server that reads no date: what ends the connection is the
+		// client.
+		server := demand(t, clients, major, func(config *tls.Config) {
+			config.ClientAuth = tls.RequireAnyClientCert
+		}, nil)
+
+		brief, briefSerial := client(t, authority, soon())
+		renewed, renewedSerial := client(t, authority, tomorrow())
+
+		var (
+			current atomic.Pointer[tls.Certificate]
+			times   atomic.Int32
+		)
+
+		current.Store(brief)
+
+		through := xhttp.NewClient(xhttp.Config{
+			Roots: server.roots,
+			Identity: func() (*tls.Certificate, error) {
+				times.Add(1)
+
+				return current.Load(), nil
+			},
+		})
+
+		if got, err := ask(t, through, server.address); err != nil || got.body != briefSerial {
+			t.Fatalf("before its certificate ends the server saw %q, %v; want %s", got.body, err, briefSerial)
+		}
+
+		current.Store(renewed)
+
+		// Past the end, by more than a clock is off by.
+		time.Sleep(time.Until(brief.Leaf.NotAfter) + 300*time.Millisecond)
+
+		got, err := ask(t, through, server.address)
+		if err != nil || got.body != renewedSerial {
+			t.Fatalf("after the certificate ended the server saw %q, %v; want the renewed one, %s",
+				got.body, err, renewedSerial)
+		}
+
+		if times.Load() != 2 || server.connections.Load() != 2 {
+			t.Errorf("the function was asked %d times for %d connections, want 2 and 2: one for each certificate",
+				times.Load(), server.connections.Load())
+		}
+	})
+}
+
+// TestAnExchangeUnderWayWhenTheCertificateEnds: it fails with ErrExpired,
+// which is no stall and no error of the caller's context, when the
+// certificate ends before the response begins and when it ends in the
+// middle of the response's body.
+func TestAnExchangeUnderWayWhenTheCertificateEnds(t *testing.T) {
+	t.Parallel()
+
+	authority, clients := vouching(t)
+
+	expired := func(t *testing.T, where string, err error) {
+		t.Helper()
+
+		if !errors.Is(err, xhttp.ErrExpired) || errors.Is(err, xhttp.ErrStalled) ||
+			errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("%s: %v, want ErrExpired and nothing else of the package's or the context's", where, err)
+		}
+	}
+
+	eachVersion(t, func(t *testing.T, major int) {
+		t.Helper()
+
+		release := make(chan struct{})
+
+		t.Cleanup(func() { close(release) })
+
+		server := demand(t, clients, major, func(config *tls.Config) {
+			config.ClientAuth = tls.RequireAnyClientCert
+		}, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/body" {
+				_, _ = io.WriteString(w, "first")
+				_ = http.NewResponseController(w).Flush()
+			}
+
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
+		})
+
+		for _, path := range []string{"/", "/body"} {
+			brief, _ := client(t, authority, soon())
+
+			through := xhttp.NewClient(xhttp.Config{Roots: server.roots, Identity: always(brief)})
+
+			started := time.Now()
+
+			got, err := ask(t, through, server.address+path)
+			expired(t, "a request for "+path, err)
+
+			if path == "/body" && got.body != "first" {
+				t.Errorf("of the body before the certificate ended, %q was read, want what the server sent", got.body)
+			}
+
+			if took := time.Since(started); took > 10*time.Second {
+				t.Errorf(
+					"a request for %s ended %v after it began, with a certificate two seconds from its end",
+					path,
+					took,
+				)
+			}
+		}
+	})
+}
+
+// TestACertificateThatHasEndedIsNotPresented: without a pin, a certificate
+// whose end has come fails the handshake with ErrExpired, and the server
+// hears no request.
+func TestACertificateThatHasEndedIsNotPresented(t *testing.T) {
+	t.Parallel()
+
+	authority, clients := vouching(t)
+	ended, _ := client(t, authority, time.Now().Add(-time.Hour))
+
+	server := demand(t, clients, 1, nil, nil)
+
+	_, err := ask(t, xhttp.NewClient(xhttp.Config{Roots: server.roots, Identity: always(ended)}), server.address)
+	if !errors.Is(err, xhttp.ErrExpired) || errors.Is(err, xhttp.ErrHandshakeRefused) {
+		t.Errorf("%v, want ErrExpired and no refusal", err)
+	}
+
+	if heard := server.requests.Load(); heard != 0 {
+		t.Errorf("the server heard %d requests", heard)
+	}
+}
+
+// TestWhatHoldsOfAnyTransportHoldsWithAnIdentity: a handshake a server
+// refuses for the level is ErrHandshakeRefused; one it never answers ends
+// after the ten seconds a handshake is given, in a timeout that is no
+// refusal; and the caller's own trace is told of a handshake that failed.
+func TestWhatHoldsOfAnyTransportHoldsWithAnIdentity(t *testing.T) {
+	t.Parallel()
+
+	authority, _ := vouching(t)
+	certificate, _ := client(t, authority, tomorrow())
+
+	t.Run("a server with no TLS 1.3", func(t *testing.T) {
+		t.Parallel()
+
+		server, roots := secure(t, ok, func(config *tls.Config) { config.MaxVersion = tls.VersionTLS12 })
+
+		var (
+			mu     sync.Mutex
+			traced []error
+			began  int
+		)
+
+		ctx := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{
+			TLSHandshakeStart: func() {
+				mu.Lock()
+				defer mu.Unlock()
+
+				began++
+			},
+			TLSHandshakeDone: func(_ tls.ConnectionState, err error) {
+				mu.Lock()
+				defer mu.Unlock()
+
+				traced = append(traced, err)
+			},
+		})
+
+		_, err := get(ctx, t, xhttp.NewClient(xhttp.Config{Roots: roots, Identity: always(certificate)}), server.URL)
+		if !errors.Is(err, xhttp.ErrHandshakeRefused) {
+			t.Errorf("a TLS 1.2 server at the baseline, with an Identity: %v, want ErrHandshakeRefused", err)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+
+		if began != 1 || len(traced) != 1 || traced[0] == nil || !errors.Is(err, traced[0]) {
+			t.Errorf("the caller's trace saw %d handshakes begin and end in %v, want one, in the error of %v",
+				began, traced, err)
+		}
+	})
+
+	t.Run("a server that never answers", func(t *testing.T) {
+		t.Parallel()
+
+		silent := "https://" + answeringEachConnection(t, func(conn net.Conn) {
+			_, _ = io.Copy(io.Discard, conn)
+		})
+
+		started := time.Now()
+
+		_, err := get(t.Context(), t, xhttp.NewClient(xhttp.Config{Identity: always(certificate)}), silent)
+
+		timeout, timed := errors.AsType[net.Error](err)
+		if !timed || !timeout.Timeout() || errors.Is(err, xhttp.ErrHandshakeRefused) {
+			t.Errorf("%v, want a timeout that is no refusal", err)
+		}
+
+		if took := time.Since(started); took < 9*time.Second || took > 20*time.Second {
+			t.Errorf("the handshake was given up after %v, want the ten seconds one is given", took)
+		}
+	})
+
+	t.Run("a handshake that works", func(t *testing.T) {
+		t.Parallel()
+
+		_, clients := vouching(t)
+		server := demand(t, clients, 2, func(config *tls.Config) { config.ClientAuth = tls.RequireAnyClientCert }, nil)
+
+		var began, ended atomic.Int32
+
+		ctx := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{
+			TLSHandshakeStart: func() { began.Add(1) },
+			TLSHandshakeDone: func(state tls.ConnectionState, err error) {
+				if err == nil && state.HandshakeComplete {
+					ended.Add(1)
+				}
+			},
+		})
+
+		through := xhttp.NewClient(xhttp.Config{Roots: server.roots, Identity: always(certificate)})
+
+		if status, err := get(ctx, t, through, server.address); err != nil || status != http.StatusOK {
+			t.Fatalf("%d, %v", status, err)
+		}
+
+		if began.Load() != 1 || ended.Load() != 1 {
+			t.Errorf("the caller's trace saw %d handshakes begin and %d end well, want one of each",
+				began.Load(), ended.Load())
+		}
+	})
+}
+
+// TestAWebsocketIsAskedOverHTTP1WithAnIdentity: a server that speaks HTTP/2
+// is asked for a websocket over HTTP/1.1, as net/http asks under any
+// transport, and for anything else over HTTP/2.
+func TestAWebsocketIsAskedOverHTTP1WithAnIdentity(t *testing.T) {
+	t.Parallel()
+
+	authority, clients := vouching(t)
+	certificate, _ := client(t, authority, tomorrow())
+
+	server := demand(t, clients, 2, nil, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, r.Proto)
+	})
+
+	config := xhttp.Config{Roots: server.roots, Identity: always(certificate)}
+
+	got, err := ask(t, xhttp.NewClient(config), server.address, "Connection", "Upgrade", "Upgrade", "websocket")
+	if err != nil || got.body != "HTTP/1.1" {
+		t.Errorf("a request for a websocket was made over %q, %v; want HTTP/1.1", got.body, err)
+	}
+
+	if got, err = ask(t, xhttp.NewClient(config), server.address); err != nil || got.body != "HTTP/2.0" {
+		t.Errorf("a request for no websocket was made over %q, %v; want HTTP/2.0", got.body, err)
+	}
+
+	// The same, of a transport with no Identity, which net/http dials for.
+	plain := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, r.Proto)
+	}))
+	plain.EnableHTTP2 = true
+	plain.StartTLS()
+	t.Cleanup(plain.Close)
+
+	roots := x509.NewCertPool()
+	roots.AddCert(plain.Certificate())
+
+	got, err = ask(
+		t,
+		xhttp.NewClient(xhttp.Config{Roots: roots}),
+		plain.URL,
+		"Connection",
+		"Upgrade",
+		"Upgrade",
+		"websocket",
+	)
+	if err != nil || got.body != "HTTP/1.1" {
+		t.Errorf("with no Identity, a request for a websocket was made over %q, %v; want HTTP/1.1", got.body, err)
+	}
+}

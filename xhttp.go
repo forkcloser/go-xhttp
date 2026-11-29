@@ -1,6 +1,7 @@
 package xhttp
 
 import (
+	"crypto/tls"
 	"crypto/x509"
 	"fmt"
 	"net/http"
@@ -22,6 +23,21 @@ type Config struct {
 	// included, and NewTransport panics when Roots, Proxy or Cleartext is
 	// set too.
 	Pin Pin
+	// Identity, when it is set, is the certificate the transport presents
+	// of itself to a server that asks for one. It is called at every TLS
+	// handshake, so a certificate that is renewed while the program runs is
+	// the one presented from then on, with no new transport. The key is the
+	// certificate's PrivateKey, a crypto.Signer: one kept in hardware does
+	// as well as one in memory. An error, or no certificate, fails the
+	// handshake with [ErrIdentity]. It is called by several goroutines at
+	// once, one for each connection being made, and is to be safe for that.
+	//
+	// Such a transport takes no proxy, the environment's included, and
+	// NewTransport panics when Proxy or Cleartext is set too. Its
+	// connections end no later than the certificate presented on them
+	// does, and an exchange that is under way then fails with
+	// [ErrExpired]; but with a Pin, under which no date is consulted.
+	Identity func() (*tls.Certificate, error)
 	// Proxy picks a request's proxy; http.ProxyFromEnvironment when nil,
 	// which net/http reads once for the process. A proxy whose URL holds
 	// credentials is reached over https only, or the request fails with

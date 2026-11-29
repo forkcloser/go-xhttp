@@ -27,6 +27,7 @@ client.Transport = retry.NewTransport(client.Transport, retry.Options{Retries: 3
 | Silent server | a request the server stops taking for a minute, a response that has not begun a minute after the request was sent, or a read of its body that waits a minute for a byte, fails with `ErrStalled` | `Config.StallTimeout`, negative to wait for ever |
 | Redirects | none from https to anything else, under any client; at most 10 under `NewClient` | a client of your own, for another limit |
 | Credential | sent over https to the hosts it names, and to no other, nor after a redirect from a host it does not name | the hosts given to `NewCredential` |
+| Client certificate | none presented | `Config.Identity`, asked at every handshake; no proxy, and no connection that outlives its certificate |
 | Offline | off | `Config.Offline` |
 
 A transport has one TLS level, for every connection it makes: a
@@ -58,6 +59,31 @@ another host or another port is not sent, it takes no proxy, and a server
 that presents another certificate is `ErrPinMismatch`, which holds the
 fingerprint presented. A certificate that is renewed is another certificate,
 and another pin.
+
+## A certificate of the client's own
+
+A server that asks its clients for a certificate is presented the one
+`Config.Identity` returns, which is asked at every TLS handshake: a
+certificate that is renewed while the program runs is the one presented from
+then on, with no new transport.
+
+```go
+client := xhttp.NewClient(xhttp.Config{
+	Roots:    roots,
+	Identity: func() (*tls.Certificate, error) { return current.Load(), nil },
+})
+```
+
+- The key is the certificate's `PrivateKey`, a `crypto.Signer`: one kept in
+  hardware does as well as one in memory.
+- It goes with the system's roots, with `Config.Roots` and with `Config.Pin`.
+- Such a transport takes no proxy, the environment's included, and sends
+  nothing in cleartext.
+- No connection outlives the certificate that was presented on it: an
+  exchange under way when it ends fails with `ErrExpired`, and the next
+  request makes a new connection, with the certificate there is by then.
+  Under a `Pin` no date is consulted, the client's own included.
+- `ErrIdentity` is the function's failure to give one.
 
 ## Retries
 
