@@ -29,7 +29,9 @@
 //     given credentials is reached over https, or the request fails with
 //     [ErrCleartext]; one that is given none may be reached in cleartext,
 //     and sees the host and port it is asked to connect to and no more of
-//     an https request.
+//     an https request. A proxy on this host, whose URL names a loopback
+//     address and not a name, is sent its credentials however it is
+//     reached: they cross no network.
 //
 // A transport given a [Pin] is one server's instead: it trusts that server by
 // the fingerprint of its certificate, whoever signed it, consults no root,
@@ -68,8 +70,8 @@
 //
 //   - [ErrOffline]: the transport was told to be offline. Nothing was dialed.
 //   - [ErrCleartext]: the request is not https, or its proxy's credentials
-//     would travel in cleartext. Fix the URL, or make the transport with
-//     Config.Cleartext.
+//     would travel a network in cleartext. Fix the URL, or make the
+//     transport with Config.Cleartext.
 //   - [ErrHandshakeRefused]: the TLS handshake failed, and neither the
 //     server's certificate nor the network is the cause. Most often the
 //     server has nothing the transport's level accepts, which no retry

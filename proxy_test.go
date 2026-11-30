@@ -5,6 +5,7 @@ package xhttp_test
 // answers 502, which is all these tests need of it.
 
 import (
+	"context"
 	"crypto/x509"
 	"errors"
 	"net"
@@ -15,6 +16,7 @@ import (
 	"os/exec"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/forkcloser/go-xhttp"
 )
@@ -93,11 +95,24 @@ func (p *standIn) took() []asked {
 	return seen
 }
 
-// TestAProxysCredentialsTravelOverHTTPSOnly: a proxy whose URL holds
-// credentials is not reached in cleartext, and the request fails with
+// byName is address with the name of this host in place of its address.
+func byName(t *testing.T, address *url.URL) *url.URL {
+	t.Helper()
+
+	named := *address
+	named.Host = net.JoinHostPort("localhost", address.Port())
+
+	return &named
+}
+
+// TestAProxysCredentialsCrossNoNetworkInCleartext: a proxy whose URL holds
+// credentials is reached over https, or at a loopback address, which is on
+// this host. Any other is not reached, and the request fails with
 // ErrCleartext before the proxy hears of it, unless the transport sends
-// cleartext. One with no credentials is reached either way.
-func TestAProxysCredentialsTravelOverHTTPSOnly(t *testing.T) {
+// cleartext: one at another address, and one under a name, localhost
+// included, which is whatever the resolver says. A proxy with no
+// credentials is reached either way.
+func TestAProxysCredentialsCrossNoNetworkInCleartext(t *testing.T) {
 	t.Parallel()
 
 	const basic = "Basic dXNlcjpzZWNyZXQ=" // user:secret
@@ -105,20 +120,30 @@ func TestAProxysCredentialsTravelOverHTTPSOnly(t *testing.T) {
 	credentials := url.UserPassword("user", "secret")
 	plain, secured := proxying(t, false), proxying(t, true)
 
-	// A SOCKS5 proxy nothing listens at: it is refused, or it is dialed.
+	connect := func(sent string) []asked {
+		return []asked{{http.MethodConnect, "server.test:443", "contract/1", sent}}
+	}
+
+	// A port of this host nothing listens at: a proxy there is refused, or
+	// it is dialed.
 	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	socks := &url.URL{Scheme: "socks5", Host: listener.Addr().String()}
+	_, port, err := net.SplitHostPort(listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	if err = listener.Close(); err != nil {
 		t.Fatal(err)
 	}
 
-	withCredentials := *socks
-	withCredentials.User = credentials
+	// at is a proxy with credentials at host, where nothing listens.
+	at := func(scheme, host string) *url.URL {
+		return &url.URL{Scheme: scheme, User: credentials, Host: net.JoinHostPort(host, port)}
+	}
 
 	for name, through := range map[string]struct {
 		proxy     *standIn
@@ -127,26 +152,50 @@ func TestAProxysCredentialsTravelOverHTTPSOnly(t *testing.T) {
 		refused   bool
 		seen      []asked
 	}{
-		"an http proxy with credentials": {
-			plain, plain.address(t, credentials), false, true, nil,
+		"an http proxy on this host, with credentials": {
+			plain, plain.address(t, credentials), false, false, connect(basic),
 		},
-		"an http proxy with a user and no password": {
-			plain, plain.address(t, url.User("user")), false, true, nil,
+		"an http proxy on this host, with a user and no password": {
+			plain, plain.address(t, url.User("user")), false, false, connect("Basic dXNlcjo="),
 		},
-		"an http proxy with none": {
-			plain, plain.address(t, nil), false, false, []asked{{http.MethodConnect, "server.test:443", "contract/1", ""}},
+		"an http proxy on this host, with none": {
+			plain, plain.address(t, nil), false, false, connect(""),
 		},
-		"an http proxy with credentials, under Cleartext": {
-			plain, plain.address(t, credentials), true, false,
-			[]asked{{http.MethodConnect, "server.test:443", "contract/1", basic}},
+		"an http proxy under the name localhost, with credentials": {
+			plain, byName(t, plain.address(t, credentials)), false, true, nil,
+		},
+		"an http proxy under the name localhost, with a user and no password": {
+			plain, byName(t, plain.address(t, url.User("user"))), false, true, nil,
+		},
+		"an http proxy under the name localhost, with none": {
+			plain, byName(t, plain.address(t, nil)), false, false, connect(""),
+		},
+		"an http proxy under the name localhost, with credentials, under Cleartext": {
+			plain, byName(t, plain.address(t, credentials)), true, false, connect(basic),
 		},
 		"an https proxy with credentials": {
-			secured, secured.address(t, credentials), false, false,
-			[]asked{{http.MethodConnect, "server.test:443", "contract/1", basic}},
+			secured, secured.address(t, credentials), false, false, connect(basic),
 		},
-		"a SOCKS5 proxy with credentials":                  {nil, &withCredentials, false, true, nil},
-		"a SOCKS5 proxy with none":                         {nil, socks, false, false, nil},
-		"a SOCKS5 proxy with credentials, under Cleartext": {nil, &withCredentials, true, false, nil},
+
+		// Where nothing listens: refused, or dialed in vain.
+		"an http proxy at another address, with credentials":                  {nil, at("http", "192.0.2.1"), false, true, nil},
+		"an http proxy at the address of every interface":                     {nil, at("http", "0.0.0.0"), false, true, nil},
+		"an http proxy at the IPv6 address of every interface":                {nil, at("http", "::"), false, true, nil},
+		"an http proxy at an address of a link":                               {nil, at("http", "fe80::1%lo0"), false, true, nil},
+		"an http proxy under another name":                                    {nil, at("http", "proxy.test"), false, true, nil},
+		"an http proxy under a name that ends as this host's does":            {nil, at("http", "proxy.localhost"), false, true, nil},
+		"an http proxy at this host's address in two numbers":                 {nil, at("http", "127.1"), false, true, nil},
+		"an http proxy at this host's address in one number":                  {nil, at("http", "2130706433"), false, true, nil},
+		"an http proxy at this host's address in hexadecimal":                 {nil, at("http", "0x7f.0.0.1"), false, true, nil},
+		"an http proxy at this host's address in octal":                       {nil, at("http", "0177.0.0.1"), false, true, nil},
+		"an http proxy at this host's IPv6 address":                           {nil, at("http", "::1"), false, false, nil},
+		"an http proxy at this host's IPv6 address, written in full":          {nil, at("http", "0:0:0:0:0:0:0:1"), false, false, nil},
+		"an http proxy at this host's address as IPv6 carries it":             {nil, at("http", "::ffff:127.0.0.1"), false, false, nil},
+		"a SOCKS5 proxy on this host, with credentials":                       {nil, at("socks5", "127.0.0.1"), false, false, nil},
+		"a SOCKS5 proxy under the name localhost, with credentials":           {nil, at("socks5", "localhost"), false, true, nil},
+		"a SOCKS5 proxy at another address, with credentials":                 {nil, at("socks5", "192.0.2.1"), false, true, nil},
+		"a SOCKS5 proxy under the name localhost, with none":                  {nil, &url.URL{Scheme: "socks5", Host: "localhost:" + port}, false, false, nil},
+		"a SOCKS5 proxy under the name localhost, with some, under Cleartext": {nil, at("socks5", "localhost"), true, false, nil},
 	} {
 		config := xhttp.Config{
 			Proxy:     http.ProxyURL(through.address),
@@ -159,7 +208,7 @@ func TestAProxysCredentialsTravelOverHTTPSOnly(t *testing.T) {
 		}
 
 		// Never answered: the stand-in opens no tunnel, and nothing listens
-		// at the SOCKS5 address.
+		// at the other addresses.
 		_, err := get(t.Context(), t, xhttp.NewClient(config), "https://server.test/")
 		if err == nil || errors.Is(err, xhttp.ErrCleartext) != through.refused {
 			t.Errorf("%s: %v; ErrCleartext: %t, want %t", name, err, !through.refused, through.refused)
@@ -172,6 +221,28 @@ func TestAProxysCredentialsTravelOverHTTPSOnly(t *testing.T) {
 		if seen := through.proxy.took(); len(seen) != len(through.seen) ||
 			len(seen) == 1 && seen[0] != through.seen[0] {
 			t.Errorf("%s: the proxy was asked %+v, want %+v", name, seen, through.seen)
+		}
+	}
+}
+
+// TestEveryLoopbackAddressIsThisHost: the whole of 127.0.0.0/8 is, by the
+// address alone: a proxy there is sent its credentials, or dialed in vain
+// where the host has no such address.
+func TestEveryLoopbackAddressIsThisHost(t *testing.T) {
+	t.Parallel()
+
+	for _, host := range []string{"127.0.0.2", "127.255.255.254"} {
+		proxy := &url.URL{Scheme: "http", User: url.UserPassword("user", "secret"), Host: host + ":9"}
+
+		// Not every host answers at once for an address it does not have.
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+
+		_, err := get(ctx, t, xhttp.NewClient(xhttp.Config{Proxy: http.ProxyURL(proxy)}), "https://server.test/")
+
+		cancel()
+
+		if err == nil || errors.Is(err, xhttp.ErrCleartext) {
+			t.Errorf("a proxy with credentials at %s: %v, want an error of the dialing", host, err)
 		}
 	}
 }
@@ -253,8 +324,12 @@ func TestTheProxyIsTheEnvironments(t *testing.T) {
 
 	again := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestTheProxyIsTheEnvironments$")
 
+	// With credentials, as an environment that proxies what runs in it on
+	// its own host has them: at a loopback address, in cleartext.
+	named := proxy.address(t, url.UserPassword("user", "secret")).String()
+
 	again.Env = append(os.Environ(),
-		"HTTPS_PROXY="+proxy.server.URL, "https_proxy="+proxy.server.URL,
+		"HTTPS_PROXY="+named, "https_proxy="+named,
 		"NO_PROXY=", "no_proxy=",
 		target+"=https://server.test/",
 	)
@@ -263,7 +338,7 @@ func TestTheProxyIsTheEnvironments(t *testing.T) {
 		t.Fatalf("the second run: %v\n%s", err, output)
 	}
 
-	want := asked{http.MethodConnect, "server.test:443", "contract/1", ""}
+	want := asked{http.MethodConnect, "server.test:443", "contract/1", "Basic dXNlcjpzZWNyZXQ="}
 
 	if seen := proxy.took(); len(seen) != 1 || seen[0] != want {
 		t.Errorf("the proxy the environment names was asked %+v, want %+v", seen, want)

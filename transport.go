@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"net/netip"
 	"net/url"
 	"reflect"
 	"sync"
@@ -128,8 +129,9 @@ func NewTransport(config Config) http.RoundTripper {
 }
 
 // proxyOf picks a request's proxy as config says, and refuses one that is
-// given credentials to send in cleartext: net/http sends those of an http
-// proxy as a header, and those of a SOCKS5 proxy as they are.
+// given credentials to send in cleartext over a network: net/http sends
+// those of an http proxy as a header, and those of a SOCKS5 proxy as they
+// are.
 func proxyOf(config Config) func(*http.Request) (*url.URL, error) {
 	// A pinned transport dials its server and nothing else: the one TLS
 	// configuration it has would hold an https proxy to the server's pin.
@@ -150,12 +152,23 @@ func proxyOf(config Config) func(*http.Request) (*url.URL, error) {
 			return proxy, err
 		}
 
-		if proxy.User != nil && proxy.Scheme != https && !config.Cleartext {
+		if proxy.User != nil && proxy.Scheme != https && !config.Cleartext && !onThisHost(proxy) {
 			return nil, fmt.Errorf("%w: credentials for the proxy %s://%s", ErrCleartext, proxy.Scheme, proxy.Host)
 		}
 
 		return proxy, nil
 	}
+}
+
+// onThisHost reports a proxy whose address is a loopback one, written as
+// an address: what is sent to it crosses no network. Not a name, localhost
+// included, which is whatever the resolver says; nor an address written
+// any other way than net/netip reads one, which a resolver may read
+// otherwise.
+func onThisHost(proxy *url.URL) bool {
+	address, err := netip.ParseAddr(proxy.Hostname())
+
+	return err == nil && address.IsLoopback()
 }
 
 func tlsConfig(config Config) *tls.Config {
