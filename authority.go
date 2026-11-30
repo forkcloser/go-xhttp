@@ -21,6 +21,10 @@ import (
 // of who it is: no name in the certificate is held to it.
 // The zero Authority is none.
 //
+// A listener of the listen package holds its clients to an Authority as a
+// transport holds its servers to one, and the two may share theirs: the
+// second function is then asked about the URI of a client too.
+//
 // It has no field and no method of its own: what it is made of is this
 // module's, shared with the listener that holds its clients to one.
 type Authority trust.Authority

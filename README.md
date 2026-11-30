@@ -140,6 +140,65 @@ client := xhttp.NewClient(xhttp.Config{
 - `ErrIdentity` is the function's failure; `ErrIdentityRefused` is the
   server's refusal of the certificate, or of a client that has none.
 
+## The server's side
+
+A server that knows its clients takes its connections from `listen.New`,
+which wraps a listener of your own and is served by `http.Server.Serve`:
+
+```go
+import "github.com/forkcloser/go-xhttp/listen"
+
+listener := listen.New(inner, listen.Config{
+	Identity:  func() (*tls.Certificate, error) { return current.Load(), nil },
+	Authority: authority,
+})
+
+err := server.Serve(listener)
+```
+
+- `Identity` is the server's own certificate, asked at every TLS handshake:
+  one that is renewed is presented from then on, with no new listener.
+- `Authority` is the value a transport takes. Every client presents a
+  certificate, which the listener verifies by itself as a transport does a
+  server's: the chain to the roots of the moment, the dates, the usage for
+  authenticating a client, exactly one URI spelled as it reads back, and
+  then the authority's own function. A handler reads that URI from
+  `Request.TLS.PeerCertificates[0].URIs[0]`.
+- Nothing is read or written on a connection past the first to expire of
+  the client's certificate and the server's own. The server closes it then,
+  at once where it was reading from it, and a handler is told by its
+  request's context.
+- A client the listener does not know completes no handshake. The reason is
+  written to the server's `ErrorLog`, and the client is told with an alert
+  of TLS, which a transport of this module reports as `ErrIdentityRefused`
+  when the alert reaches it.
+- `Config.TLS` is a transport's level. The server keeps its timeouts, the
+  time it gives a handshake among them, and HTTP/2.
+
+Where the two sides know each other by a key alone, `Keys` takes the place
+of the listener's `Authority`, and the transport has a pin of the server's
+key:
+
+```go
+listener := listen.New(inner, listen.Config{
+	Identity: identity,
+	Keys: func(key crypto.PublicKey) error {
+		if !client.Equal(key) {
+			return errUnknownClient
+		}
+
+		return nil
+	},
+})
+
+pin, err := xhttp.NewKeyPin("issuer.example:8443", serverKey)
+client := xhttp.NewClient(xhttp.Config{Pin: pin, Identity: identity})
+```
+
+The function is asked at every handshake about the public key of the
+certificate the client presented, so the keys the program knows may change
+while it runs. No chain and no date is consulted, on either side.
+
 ## Retries
 
 `retry.NewTransport` wraps any `http.RoundTripper`. It sends a request again
@@ -150,8 +209,9 @@ jittered backoff, obeys `Retry-After` up to `Options.MaxBackoff`, and returns
 the last attempt's response whatever its status: the status is the caller's
 to read, as with any `http.RoundTripper`.
 
-The package docs hold the whole contract: `go doc github.com/forkcloser/go-xhttp`
-and `go doc github.com/forkcloser/go-xhttp/retry`.
+The package docs hold the whole contract: `go doc github.com/forkcloser/go-xhttp`,
+`go doc github.com/forkcloser/go-xhttp/listen` and
+`go doc github.com/forkcloser/go-xhttp/retry`.
 
 ## Developing
 

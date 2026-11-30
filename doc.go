@@ -124,5 +124,7 @@
 // Every other error is the standard library's and passes through unchanged.
 //
 // The retry subpackage wraps any transport with retries of what is safe to
-// send again.
+// send again. The listen subpackage is the other side of a transport that
+// has an Identity: a listener for a server that holds its clients to an
+// [Authority], or knows them by their keys.
 package xhttp
