@@ -65,3 +65,11 @@
 #   unshipped:                       # the main packages under cmd/ no release ships (book/releasing.md):
 #     - ./cmd/gen                    #   built and run from the tree; one command per entry, read by
 #                                    #   limen's workflows rule, nothing for golangci-lint
+golangci:
+  linters:
+    settings:
+      wrapcheck:
+        ignore-package-globs:
+          # The module's own internal packages: an error one of them returns
+          # is this module's already, wrapped where it was made.
+          - github.com/forkcloser/go-xhttp/internal/*

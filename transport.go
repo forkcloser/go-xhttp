@@ -16,6 +16,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/forkcloser/go-xhttp/internal/trust"
 )
 
 // https is the one scheme the baseline sends, and a credential travels.
@@ -76,13 +78,13 @@ func NewTransport(config Config) http.RoundTripper {
 	// roots of another kind or a pin beside it would not be consulted, an
 	// https proxy would be held to it, and a cleartext connection has no
 	// certificate.
-	if config.Authority.roots != nil &&
+	if trust.Authority(config.Authority).Set() &&
 		(config.Roots != nil || config.Pin.set || config.Proxy != nil || config.Cleartext) {
 		panic("xhttp: a transport with an Authority trusts by nothing else, takes no proxy and sends nothing " +
 			"in cleartext: Config.Roots, Config.Pin, Config.Proxy and Config.Cleartext must be unset")
 	}
 
-	presents := config.Identity != nil || config.Authority.roots != nil
+	presents := config.Identity != nil || trust.Authority(config.Authority).Set()
 
 	stall := config.StallTimeout
 	if stall == 0 {
@@ -137,7 +139,7 @@ func proxyOf(config Config) func(*http.Request) (*url.URL, error) {
 	// configuration it has would hold an https proxy to the server's pin.
 	// One with an Identity would present it to an https proxy, and one with
 	// an Authority would hold the proxy to it.
-	if config.Pin.set || config.Identity != nil || config.Authority.roots != nil {
+	if config.Pin.set || config.Identity != nil || trust.Authority(config.Authority).Set() {
 		return nil
 	}
 
@@ -182,14 +184,7 @@ func tlsConfig(config Config) *tls.Config {
 		made.VerifyConnection = config.Pin.verify
 	}
 
-	switch config.TLS {
-	case HybridOnly:
-		made.MinVersion = tls.VersionTLS13
-		made.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768, tls.SecP256r1MLKEM768, tls.SecP384r1MLKEM1024}
-	case Classical:
-		made.MinVersion = tls.VersionTLS13
-	case Legacy:
-	default:
+	if !trust.Level(made, int(config.TLS)) {
 		panic(fmt.Sprintf("xhttp: there is no TLS level %d", config.TLS))
 	}
 

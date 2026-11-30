@@ -1,11 +1,10 @@
 package xhttp
 
 import (
-	"crypto/tls"
 	"crypto/x509"
-	"encoding/asn1"
-	"fmt"
 	"net/url"
+
+	"github.com/forkcloser/go-xhttp/internal/trust"
 )
 
 // Authority is the servers an authority of the program's own vouches for,
@@ -21,10 +20,10 @@ import (
 // certificate's. The host of a request says where the server is and nothing
 // of who it is: no name in the certificate is held to it.
 // The zero Authority is none.
-type Authority struct {
-	roots   func() *x509.CertPool
-	accepts func(identity *url.URL) error
-}
+//
+// It has no field and no method of its own: what it is made of is this
+// module's, shared with the listener that holds its clients to one.
+type Authority trust.Authority
 
 // NewAuthority returns the authority whose roots are what roots returns, and
 // whose servers are the ones accepts returns no error for.
@@ -52,99 +51,5 @@ func NewAuthority(roots func() *x509.CertPool, accepts func(identity *url.URL) e
 		panic("xhttp: an Authority has roots and says which servers it accepts: neither function may be nil")
 	}
 
-	return Authority{roots: roots, accepts: accepts}
-}
-
-// uniformResourceIdentifier is the tag of a URI among the names of a
-// certificate (RFC 5280, 4.2.1.6).
-const uniformResourceIdentifier = 6
-
-// spelled is the URIs among a certificate's names as the certificate writes
-// them, which x509 keeps only as it read them. x509 has read the extension
-// already: one this could not read gives none, and is refused.
-func spelled(leaf *x509.Certificate) []string {
-	// The extension that holds those names.
-	subjectAltName := asn1.ObjectIdentifier{2, 5, 29, 17}
-
-	var written []string
-
-	for _, extension := range leaf.Extensions {
-		if !extension.Id.Equal(subjectAltName) {
-			continue
-		}
-
-		var names asn1.RawValue
-
-		if _, err := asn1.Unmarshal(extension.Value, &names); err != nil {
-			return nil
-		}
-
-		for rest := names.Bytes; len(rest) != 0; {
-			var (
-				name asn1.RawValue
-				err  error
-			)
-
-			if rest, err = asn1.Unmarshal(rest, &name); err != nil {
-				return nil
-			}
-
-			if name.Class == asn1.ClassContextSpecific && name.Tag == uniformResourceIdentifier {
-				written = append(written, string(name.Bytes))
-			}
-		}
-	}
-
-	return written
-}
-
-// verify is what an authority's transport holds a handshake to, in the
-// tls.Config.VerifyConnection of each of its connections, where crypto/tls
-// itself verifies nothing (presenter.connect). On the client's side the
-// peer's certificates are never empty, and the first is the server's own.
-func (a Authority) verify(state tls.ConnectionState) error {
-	roots := a.roots()
-	// To x509, no pool is the system's.
-	if roots == nil {
-		return fmt.Errorf("%w: the authority has no roots", ErrAuthorityMismatch)
-	}
-
-	leaf, between := state.PeerCertificates[0], x509.NewCertPool()
-
-	for _, certificate := range state.PeerCertificates[1:] {
-		between.AddCert(certificate)
-	}
-
-	_, err := leaf.Verify(x509.VerifyOptions{
-		Roots:         roots,
-		Intermediates: between,
-		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-	})
-	if err != nil {
-		return fmt.Errorf("%w: %w", ErrAuthorityMismatch, err)
-	}
-
-	if len(leaf.URIs) != 1 {
-		return fmt.Errorf("%w: the server's certificate bears %d URIs, and is known by exactly one",
-			ErrAuthorityMismatch, len(leaf.URIs))
-	}
-
-	// What the program is asked about is what x509 read, and two spellings
-	// may read alike.
-	if written := spelled(leaf); len(written) != 1 || written[0] != leaf.URIs[0].String() {
-		return fmt.Errorf(
-			"%w: the server's certificate writes its URI as %q, which does not read back as it is written",
-			ErrAuthorityMismatch,
-			written,
-		)
-	}
-
-	// A copy: the certificate's own is what Response.TLS shows.
-	identity := *leaf.URIs[0]
-
-	if err = a.accepts(&identity); err != nil {
-		return fmt.Errorf("%w: %s: %w", ErrAuthorityMismatch, leaf.URIs[0], err)
-	}
-
-	return nil
+	return Authority(trust.NewAuthority(roots, accepts))
 }

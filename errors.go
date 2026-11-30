@@ -1,6 +1,10 @@
 package xhttp
 
-import "errors"
+import (
+	"errors"
+
+	"github.com/forkcloser/go-xhttp/internal/trust"
+)
 
 var (
 	// ErrOffline is the error of every request through an offline transport.
@@ -87,5 +91,5 @@ var (
 	// than the certificate it presented on it expires; one that has an
 	// [Authority], no later than the server's does. The next request makes
 	// a new connection, with the certificates there are then.
-	ErrExpired = errors.New("the connection's certificate has expired")
+	ErrExpired = trust.ErrExpired
 )
