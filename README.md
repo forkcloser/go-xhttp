@@ -22,7 +22,7 @@ client.Transport = retry.NewTransport(client.Transport, retry.Options{Retries: 3
 |---|---|---|
 | Scheme | https only, `ErrCleartext` otherwise | `Config.Cleartext` |
 | Proxy | the environment's; credentials for it over https only, or to a loopback address (`127.0.0.1`, `[::1]`; not the name `localhost`), `ErrCleartext` otherwise | `Config.Proxy`, `Config.Cleartext` |
-| Trust | the system's roots | `Config.Roots`; or `Config.Pin`, one server by its certificate's fingerprint and no other host, `ErrPinMismatch` otherwise; or `Config.Authority`, the servers of an authority of your own by the URI in their certificates, `ErrAuthorityMismatch` otherwise |
+| Trust | the system's roots | `Config.Roots`; or `Config.Pin`, one server by its certificate's fingerprint or by its public key, and no other host, `ErrPinMismatch` otherwise; or `Config.Authority`, the servers of an authority of your own by the URI in their certificates, `ErrAuthorityMismatch` otherwise |
 | TLS | `HybridOnly`: TLS 1.3, post-quantum hybrid key exchanges only | `Config.TLS`: `Classical`, `Legacy`, for the whole transport |
 | Silent server | a request the server stops taking for a minute, a response that has not begun a minute after the request was sent, or a read of its body that waits a minute for a byte, fails with `ErrStalled` | `Config.StallTimeout`, negative to wait for ever |
 | Redirects | none from https to anything else, under any client; at most 10 under `NewClient` | a client of your own, for another limit |
@@ -59,6 +59,19 @@ another host or another port is not sent, it takes no proxy, and a server
 that presents another certificate is `ErrPinMismatch`, which holds the
 fingerprint presented. A certificate that is renewed is another certificate,
 and another pin.
+
+A server known by its key alone, whose certificate is made anew around it,
+is pinned to the key instead:
+
+```go
+pin, err := xhttp.NewKeyPin("issuer.example:8443", current, next)
+```
+
+A server that presents a certificate of any of those public keys is the
+pinned one, and everything else of a pin holds. Two keys are for the time a
+server's key is being replaced: the one it has and the one it will have,
+given to the client ahead of the day. A key is what crypto/x509 gives for a
+certificate's, an `*ecdsa.PublicKey` or an `ed25519.PublicKey` for instance.
 
 ## The servers of an authority of your own
 

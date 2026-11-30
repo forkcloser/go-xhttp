@@ -37,6 +37,9 @@
 // the fingerprint of its certificate, whoever signed it, consults no root,
 // takes no proxy, and sends no request to another host. That is for a server
 // no authority vouches for, a device with a certificate of its own making.
+// A pin from [NewKeyPin] is of the server's public key in place of the
+// fingerprint, for a server whose certificate is made anew around a key that
+// stays.
 //
 // A transport given an [Authority] trusts the servers of an authority of the
 // program's own instead: each by the one URI its certificate bears, which a
@@ -87,12 +90,14 @@
 //   - [ErrCredential]: [NewCredential] was given what would not arrive as
 //     it is, or could never match. Fix the argument the error names.
 //   - [ErrPin]: [NewPin] was given what is no host, or no SHA-256
-//     fingerprint. Fix the argument the error names.
+//     fingerprint, or [NewKeyPin] what is no host, no key, or a key no
+//     certificate can hold. Fix the argument the error names.
 //   - [ErrPinMismatch]: what a pinned transport met is not the pinned
 //     server. Either the request is for another host, and was not sent, or
-//     the server presents another certificate than the pinned one: it was
-//     replaced, or something stands between. The error has the fingerprint
-//     that was presented; nothing was sent over that connection. That
+//     the server presents another certificate than the pinned one, or one
+//     of another key: it was replaced, or something stands between. The
+//     error has the fingerprint that was presented, of the certificate or
+//     of its key; nothing was sent over that connection. That
 //     something stands between is not always this error: see
 //     [ErrHandshakeRefused].
 //   - [ErrAuthorityMismatch]: what a transport that has an [Authority] met
