@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -44,12 +45,16 @@ type transport struct {
 	userAgent string
 	cleartext bool
 	offline   bool
+	// presents is set for a transport that has an Identity or an Authority,
+	// whose TLS connections it makes itself (presenting).
+	presents bool
 }
 
 // NewTransport returns a transport under config, with a connection pool of
 // its own. Its CloseIdleConnections is the one http.Client calls. It panics
-// on a TLSLevel there is none of, and on a Pin given with Roots, a Proxy or
-// Cleartext.
+// on a TLSLevel there is none of, and on what a Config cannot say together:
+// a Pin with Roots, a Proxy or Cleartext; an Identity with a Proxy or
+// Cleartext; an Authority with Roots, a Pin, a Proxy or Cleartext.
 func NewTransport(config Config) http.RoundTripper {
 	// A Config that says both is the program's mistake: roots would not be
 	// consulted, a proxy is another server than the pinned one, and a
@@ -58,6 +63,25 @@ func NewTransport(config Config) http.RoundTripper {
 		panic("xhttp: a transport with a Pin consults no roots, takes no proxy and sends nothing in cleartext: " +
 			"Config.Roots, Config.Proxy and Config.Cleartext must be unset")
 	}
+
+	// And so does one that says both of these: a proxy over https would be
+	// presented the certificate, and a cleartext connection presents none.
+	if config.Identity != nil && (config.Proxy != nil || config.Cleartext) {
+		panic("xhttp: a transport with an Identity takes no proxy and sends nothing in cleartext: " +
+			"Config.Proxy and Config.Cleartext must be unset")
+	}
+
+	// And an authority is all there is to trust a server by, as a pin is:
+	// roots of another kind or a pin beside it would not be consulted, an
+	// https proxy would be held to it, and a cleartext connection has no
+	// certificate.
+	if config.Authority.roots != nil &&
+		(config.Roots != nil || config.Pin.set || config.Proxy != nil || config.Cleartext) {
+		panic("xhttp: a transport with an Authority trusts by nothing else, takes no proxy and sends nothing " +
+			"in cleartext: Config.Roots, Config.Pin, Config.Proxy and Config.Cleartext must be unset")
+	}
+
+	presents := config.Identity != nil || config.Authority.roots != nil
 
 	stall := config.StallTimeout
 	if stall == 0 {
@@ -71,26 +95,35 @@ func NewTransport(config Config) http.RoundTripper {
 		toProxy = http.Header{"User-Agent": {config.UserAgent}}
 	}
 
+	dial := (&net.Dialer{Timeout: dialTimeout, KeepAlive: dialKeepAlive}).DialContext
+
+	base := &http.Transport{
+		Proxy:                 proxyOf(config),
+		ProxyConnectHeader:    toProxy,
+		DialContext:           dial,
+		ForceAttemptHTTP2:     true,
+		TLSClientConfig:       tlsConfig(config),
+		TLSHandshakeTimeout:   tlsHandshakeTimeout,
+		IdleConnTimeout:       idleConnTimeout,
+		ExpectContinueTimeout: expectContinueTimeout,
+		MaxIdleConns:          maxIdleConns,
+		MaxIdleConnsPerHost:   maxIdleConnsPerHost,
+		MaxConnsPerHost:       maxConnsPerHost,
+		HTTP2:                 &http.HTTP2Config{SendPingTimeout: pingAfter, PingTimeout: pingTimeout},
+	}
+
+	if presents {
+		base.DialTLSContext = presenting(config, dial)
+	}
+
 	return &transport{
-		base: &http.Transport{
-			Proxy:                 proxyOf(config),
-			ProxyConnectHeader:    toProxy,
-			DialContext:           (&net.Dialer{Timeout: dialTimeout, KeepAlive: dialKeepAlive}).DialContext,
-			ForceAttemptHTTP2:     true,
-			TLSClientConfig:       tlsConfig(config),
-			TLSHandshakeTimeout:   tlsHandshakeTimeout,
-			IdleConnTimeout:       idleConnTimeout,
-			ExpectContinueTimeout: expectContinueTimeout,
-			MaxIdleConns:          maxIdleConns,
-			MaxIdleConnsPerHost:   maxIdleConnsPerHost,
-			MaxConnsPerHost:       maxConnsPerHost,
-			HTTP2:                 &http.HTTP2Config{SendPingTimeout: pingAfter, PingTimeout: pingTimeout},
-		},
+		base:      base,
 		pin:       config.Pin,
 		stall:     max(stall, 0),
 		userAgent: config.UserAgent,
 		cleartext: config.Cleartext,
 		offline:   config.Offline,
+		presents:  presents,
 	}
 }
 
@@ -100,7 +133,9 @@ func NewTransport(config Config) http.RoundTripper {
 func proxyOf(config Config) func(*http.Request) (*url.URL, error) {
 	// A pinned transport dials its server and nothing else: the one TLS
 	// configuration it has would hold an https proxy to the server's pin.
-	if config.Pin.set {
+	// One with an Identity would present it to an https proxy, and one with
+	// an Authority would hold the proxy to it.
+	if config.Pin.set || config.Identity != nil || config.Authority.roots != nil {
 		return nil
 	}
 
@@ -189,6 +224,10 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		TLSHandshakeDone: shaken.done,
 		WroteRequest:     awaited.sent,
 	})
+
+	if t.presents {
+		ctx = hinting(ctx, req)
+	}
 
 	resp, err := t.base.RoundTrip(t.outgoing(ctx, req, awaited))
 
@@ -304,25 +343,87 @@ func (h *handshakes) done(_ tls.ConnectionState, err error) {
 // servers with no TLS 1.3, one says so with an alert, and the other answers
 // in TLS 1.2 and it is this side that ends the handshake, with an error that
 // has no type.
+//
+// A server that turns the client down for its certificate is not in it, and
+// is marked for what it is, wherever it says so: in the handshake with TLS
+// 1.2, and after it with TLS 1.3, where the client's side of the handshake
+// is done before the server has read the certificate.
 func (h *handshakes) refused(err error) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+
+	if turnedDown(err) {
+		return fmt.Errorf("%w: %w", ErrIdentityRefused, err)
+	}
 
 	// The handshake's error itself, in err's chain: a connection net/http
 	// makes for a request may fail while the request travels on another,
 	// and ends in an error that is not the handshake's. No error has the
 	// nil of a handshake that worked in its chain.
-	if errors.Is(err, h.last) && !untrusted(h.last) && !ofTheNetwork(h.last) && !errors.Is(h.last, ErrPinMismatch) {
+	if errors.Is(err, h.last) && !untrusted(h.last) && !ofTheNetwork(h.last) && !named(h.last) {
 		return fmt.Errorf("%w: %w", ErrHandshakeRefused, err)
 	}
 
 	return err
 }
 
+// named reports a handshake's failure that has a sentinel of its own, and is
+// no refusal.
+func named(err error) bool {
+	return errors.Is(err, ErrPinMismatch) || errors.Is(err, ErrAuthorityMismatch) ||
+		errors.Is(err, ErrIdentity) || errors.Is(err, ErrExpired)
+}
+
 func untrusted(err error) bool {
 	_, found := errors.AsType[*tls.CertificateVerificationError](err)
 
 	return found
+}
+
+// The alerts of TLS by which a server refuses a client for its certificate,
+// as Go's server sends them (RFC 8446, section 6.2): the certificate is
+// bad, has expired, is of an authority it does not know, or is missing.
+// The RFC has others a server may refuse one with (unsupported, revoked,
+// unknown, access denied), which no server here has been seen to send.
+const (
+	alertBadCertificate      = 42
+	alertCertificateExpired  = 45
+	alertUnknownCA           = 48
+	alertCertificateRequired = 116
+)
+
+// turnedDown reports an error that is a server's refusal of the client's
+// certificate: one of those alerts, received.
+//
+// crypto/tls gives an alert it received as a *net.OpError of the operation
+// "remote error" around a value of a type it does not export, a uint8 that
+// is the alert's number, and gives no other way to that number: its
+// exported AlertError is QUIC's, and no error is one. The number is read
+// from the value for what it is. Were crypto/tls to change how it holds an
+// alert, nothing would be taken for a refusal that is none: the error
+// would pass as it came, and the tests of a refusal would say so.
+//
+// Not every refusal comes as one. A server that hangs up on its alert may
+// have it lost with the connection, to this client as to any; and
+// net/http's HTTP/2 keeps nothing of what ends a connection before its
+// first request is on its way.
+func turnedDown(err error) bool {
+	failed, found := errors.AsType[*net.OpError](err)
+	if !found || failed.Op != "remote error" || failed.Err == nil {
+		return false
+	}
+
+	alert := reflect.ValueOf(failed.Err)
+	if alert.Kind() != reflect.Uint8 {
+		return false
+	}
+
+	switch alert.Uint() {
+	case alertBadCertificate, alertCertificateExpired, alertUnknownCA, alertCertificateRequired:
+		return true
+	default:
+		return false
+	}
 }
 
 // ofTheNetwork reports a handshake that the connection ended, or time did,

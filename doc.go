@@ -36,6 +36,25 @@
 // takes no proxy, and sends no request to another host. That is for a server
 // no authority vouches for, a device with a certificate of its own making.
 //
+// A transport given an [Authority] trusts the servers of an authority of the
+// program's own instead: each by the one URI its certificate bears, which a
+// function of the program's accepts or refuses, and by no host name, under
+// roots that may be replaced while the program runs. It consults no other
+// root, takes no proxy, and none of its connections outlives the server's
+// certificate.
+//
+// A transport given an identity ([Config.Identity]) presents a certificate
+// of its own to a server that asks for one: the one the program has at each
+// handshake, so that a certificate renewed while the program runs is
+// presented from then on. It goes with the system's roots, with
+// [Config.Roots], with a [Pin] and with an [Authority]. Such a transport takes no proxy, and none
+// of its connections outlives the certificate it presented on it, but under
+// a Pin, where no date is consulted: an exchange that is under way when the
+// certificate ends fails with [ErrExpired], and the next one makes a new
+// connection. A request that asks for a websocket is made over HTTP/1.1,
+// as under any transport, and so is one that names the websocket in its
+// Upgrade header alone.
+//
 // A transport carries no request that a redirect leads to from https to
 // anything else, whatever client follows the redirect, and a client from
 // [NewClient] follows at most ten: both are [ErrRedirect]. [Authorize] adds a
@@ -44,8 +63,8 @@
 //
 // # Errors
 //
-// A fault the package itself raises wraps one of eight sentinels, each named
-// for what a caller does on it:
+// A fault the package itself raises wraps one of eleven sentinels, each
+// named for what a caller does on it:
 //
 //   - [ErrOffline]: the transport was told to be offline. Nothing was dialed.
 //   - [ErrCleartext]: the request is not https, or its proxy's credentials
@@ -74,6 +93,26 @@
 //     that was presented; nothing was sent over that connection. That
 //     something stands between is not always this error: see
 //     [ErrHandshakeRefused].
+//   - [ErrAuthorityMismatch]: what a transport that has an [Authority] met
+//     is not a server of that authority: its certificate does not chain to
+//     the authority's roots of the moment, is out of its dates, or bears a
+//     URI the program refuses, or none, or several, or one that does not
+//     read back as it is written. The chain has x509's error when x509
+//     refused, and the program's own when the program did; nothing was sent
+//     over that connection.
+//   - [ErrIdentity]: the transport had no certificate to present: its
+//     [Config.Identity] failed, with an error that is in the chain, or gave
+//     none. Nothing of the request was sent.
+//   - [ErrIdentityRefused]: the server turned the transport down for its
+//     certificate, the one it presented or the one it did not have. No
+//     retry changes that; another certificate may. A server says no more
+//     than that it refuses, and with TLS 1.3 says it once the handshake is
+//     over for the client, so it is the request that fails with it. A
+//     refusal whose alert does not arrive is not this error: the
+//     sentinel's own doc says when that is.
+//   - [ErrExpired]: the connection reached the end of the certificate the
+//     transport presented on it, in the middle of the exchange. Ask again:
+//     the next connection presents the certificate there is by then.
 //
 // Every other error is the standard library's and passes through unchanged.
 //

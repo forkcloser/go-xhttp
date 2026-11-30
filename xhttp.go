@@ -1,6 +1,7 @@
 package xhttp
 
 import (
+	"crypto/tls"
 	"crypto/x509"
 	"fmt"
 	"net/http"
@@ -13,15 +14,44 @@ import (
 type Config struct {
 	// TLS is the level of every connection the transport makes.
 	TLS TLSLevel
-	// Roots is the certificate authorities trusted; the system's when nil.
+	// Roots is the certificate authorities trusted, each server by its host
+	// name; the system's when nil.
 	Roots *x509.CertPool
 	// Pin, when it is not the zero Pin, makes the transport one server's:
 	// it trusts that server by the fingerprint of its certificate, in place
 	// of any authority, and fails a request for any other host with
 	// [ErrPinMismatch]. Such a transport takes no proxy, the environment's
-	// included, and NewTransport panics when Roots, Proxy or Cleartext is
-	// set too.
+	// included, and NewTransport panics when Roots, Authority, Proxy or
+	// Cleartext is set too.
 	Pin Pin
+	// Authority, when it is not the zero Authority, makes the transport
+	// trust the servers of an authority of the program's own, in place of
+	// Roots and of any host name: each by the URI in its certificate, which
+	// the program accepts or refuses, under the roots the authority has at
+	// each handshake. Any other server fails the handshake with
+	// [ErrAuthorityMismatch]. Such a transport takes no proxy, the
+	// environment's included, and NewTransport panics when Roots, Pin,
+	// Proxy or Cleartext is set too. Its connections end no later than the
+	// server's certificate does, and an exchange that is under way then
+	// fails with [ErrExpired].
+	Authority Authority
+	// Identity, when it is set, is the certificate the transport presents
+	// of itself to a server that asks for one. It is called at every TLS
+	// handshake, so a certificate that is renewed while the program runs is
+	// the one presented from then on, with no new transport. The key is the
+	// certificate's PrivateKey, a crypto.Signer: one kept in hardware does
+	// as well as one in memory. An error, or no certificate, fails the
+	// handshake with [ErrIdentity]; a server that refuses what it is given
+	// fails the request with [ErrIdentityRefused]. It is called by several
+	// goroutines at once, one for each connection being made, and is to be
+	// safe for that.
+	//
+	// Such a transport takes no proxy, the environment's included, and
+	// NewTransport panics when Proxy or Cleartext is set too. Its
+	// connections end no later than the certificate presented on them
+	// does, and an exchange that is under way then fails with
+	// [ErrExpired]; but with a Pin, under which no date is consulted.
+	Identity func() (*tls.Certificate, error)
 	// Proxy picks a request's proxy; http.ProxyFromEnvironment when nil,
 	// which net/http reads once for the process. A proxy whose URL holds
 	// credentials is reached over https only, or the request fails with

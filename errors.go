@@ -10,10 +10,10 @@ var (
 	// transport that was not told to send cleartext.
 	ErrCleartext = errors.New("not https")
 	// ErrHandshakeRefused is the error of a TLS handshake that failed, when
-	// neither the server's certificate nor the network is the cause: most
-	// often a server that offers no key exchange, or no TLS version, the
-	// transport's [TLSLevel] accepts, whichever side ends the handshake over
-	// it.
+	// neither the server's certificate, nor the transport's own, nor the
+	// network is the cause: most often a server that offers no key exchange,
+	// or no TLS version, the transport's [TLSLevel] accepts, whichever side
+	// ends the handshake over it.
 	// A failure of the server's own in the middle of a handshake is in it
 	// too, and may pass at another attempt: nothing tells the two apart.
 	// Nor does it say whose doing it was: nothing that ends a handshake is
@@ -45,4 +45,44 @@ var (
 	// does not hold its key matches the pin, and fails the handshake as
 	// [ErrHandshakeRefused].
 	ErrPinMismatch = errors.New("not the pinned server")
+	// ErrAuthorityMismatch is the error of a transport that has an
+	// [Authority] when the server it meets is not one of that authority's:
+	// its certificate does not chain to the roots the authority has at that
+	// moment, is out of its dates or is not one for authenticating a server,
+	// with x509's error in the chain; or it bears no URI, or more than one,
+	// or one that does not read back as the certificate writes it;
+	// or the program's own function refused its URI, with that function's
+	// error in the chain. The TLS handshake is not completed, and nothing of
+	// the request is sent.
+	ErrAuthorityMismatch = errors.New("not a server of the authority")
+	// ErrIdentity is the error of a TLS handshake for which the transport
+	// had no certificate of its own to present: [Config.Identity] returned
+	// an error, which is in the chain, or no certificate, or one that
+	// cannot be read. The server asked for one, and was given none.
+	ErrIdentity = errors.New("no certificate to present")
+	// ErrIdentityRefused is the error of a request to a server that turned
+	// the transport down for its certificate: the one it presented, or the
+	// one the server wanted and was not given. It is what the server said
+	// and no more: a server says so with an alert of TLS, which names no
+	// reason a client can rely on, and with TLS 1.3 says so once the
+	// handshake is done on the client's side, so that it is the request
+	// that fails. Asking again changes nothing until the certificate does.
+	//
+	// It is the server's word when that word arrives, and a refusal does
+	// not always come as it. A server that hangs up as it refuses may have
+	// its alert lost with the connection, and the error is then the
+	// network's, a connection reset or closed. Over HTTP/2, net/http keeps
+	// nothing of an alert that comes before the first request is on its
+	// way, and the error is then its own. And with TLS 1.2 a server that
+	// wants a certificate and is given none has no alert to say so with: it
+	// ends the handshake as it ends any it refuses, in
+	// [ErrHandshakeRefused].
+	ErrIdentityRefused = errors.New("the server refused the client's certificate")
+	// ErrExpired is the error of an exchange on a connection that reached
+	// the end of a certificate it was authenticated with. A transport that
+	// has a [Config.Identity], and no [Pin], closes each connection no later
+	// than the certificate it presented on it expires; one that has an
+	// [Authority], no later than the server's does. The next request makes
+	// a new connection, with the certificates there are then.
+	ErrExpired = errors.New("the connection's certificate has expired")
 )
