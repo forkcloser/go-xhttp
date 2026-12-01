@@ -1,28 +1,47 @@
 package xhttp
 
 import (
+	"crypto"
 	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 )
 
-// Pin is a server trusted by the fingerprint of its certificate, and by
-// nothing else, made by [NewPin]. A transport that has one ([Config.Pin])
+// Pin is a server trusted by the fingerprint of its certificate, or by its
+// public key, and by nothing else: made by [NewPin] for the one, and by
+// [NewKeyPin] for the other. A transport that has one ([Config.Pin])
 // completes a TLS handshake only with a server that presents that very
-// certificate, whoever signed it, whatever name it bears and whenever it
-// expires, and that proves it holds the certificate's key, as every TLS
-// handshake has a server do. Such a transport reaches no host but the pinned
-// one, so that the holder of that key is never taken for another server.
-// The zero Pin is none.
+// certificate, or a certificate of one of those keys, whoever signed it,
+// whatever name it bears and whenever it expires, and that proves it holds
+// the certificate's key, as every TLS handshake has a server do. Such a
+// transport reaches no host but the pinned one, so that the holder of that
+// key is never taken for another server. The zero Pin is none.
+//
+// A Pin is a value: two of them are compared with ==, and are equal when
+// they are of the same server and the same fingerprint, or the same keys.
 type Pin struct {
 	host host
-	sum  [sha256.Size]byte
+	// sum is the SHA-256 of the certificate, of a pin NewPin made.
+	sum [sha256.Size]byte
+	// keys is the SHA-256 of each public key, written as a certificate
+	// holds one, of a pin NewKeyPin made: one after the other, each once, in
+	// the order of their bytes. Empty for a pin NewPin made. A string and
+	// no slice, which would make a Pin no value: not compared, and shared
+	// between its copies.
+	keys string
 	set  bool
 }
 
-var errNoFingerprint = errors.New("not the SHA-256 of a certificate in hexadecimal")
+var (
+	errNoFingerprint = errors.New("not the SHA-256 of a certificate in hexadecimal")
+	errNoKey         = errors.New("a server is pinned to one public key at least")
+	errHalfKey       = errors.New("not a whole public key")
+)
 
 // A fingerprint as openssl prints it: a pair of digits for each byte, and a
 // colon between two pairs.
@@ -74,13 +93,95 @@ func NewPin(server, fingerprint string) (Pin, error) {
 	return made, nil
 }
 
-// String is the host and the fingerprint, neither of which is a secret.
-func (p Pin) String() string {
-	if !p.set {
-		return "no pin"
+// NewKeyPin returns the pin of server to its public key, in place of its
+// certificate's fingerprint: a server that presents a certificate of any of
+// keys is the pinned one, whatever else that certificate says. That is for
+// a server known by a key alone, whose certificate is made anew around it,
+// at each start for one: no two of those have the same fingerprint.
+//
+// The server is written as for [NewPin]. A key is one a certificate can
+// hold, of the type crypto/x509 gives a certificate's ([x509.Certificate],
+// PublicKey): an *rsa.PublicKey, an *ecdsa.PublicKey, an ed25519.PublicKey.
+// One key at least is needed, and
+// several are for the time a server's key is being replaced: the one it
+// has, and the one it will have, given to the transport ahead of the day.
+// The keys are read here and not kept: one changed afterwards changes no
+// pin. Their order does not count, nor a key given twice: two pins of one
+// server and the same keys are equal.
+//
+// Anything else is [ErrPin].
+func NewKeyPin(server string, keys ...crypto.PublicKey) (Pin, error) {
+	parsed, err := parseHost(server)
+	if err != nil {
+		return Pin{}, fmt.Errorf("%w: host %q: %w", ErrPin, server, err)
 	}
 
-	return fmt.Sprintf("%s pinned to %x", p.host, p.sum)
+	if len(keys) == 0 {
+		return Pin{}, fmt.Errorf("%w: %w", ErrPin, errNoKey)
+	}
+
+	sums := make([]string, 0, len(keys))
+
+	for at, key := range keys {
+		sum, err := keyed(key)
+		if err != nil {
+			return Pin{}, fmt.Errorf("%w: key %d of %d: %w", ErrPin, at+1, len(keys), err)
+		}
+
+		sums = append(sums, string(sum[:]))
+	}
+
+	// One writing for one set of keys.
+	slices.Sort(sums)
+
+	return Pin{host: parsed, keys: strings.Join(slices.Compact(sums), ""), set: true}, nil
+}
+
+// keyed is the SHA-256 of a public key as crypto/x509 writes one in a
+// certificate, its SubjectPublicKeyInfo: one writing for one key, whichever
+// certificate holds it.
+func keyed(key crypto.PublicKey) (sum [sha256.Size]byte, err error) {
+	// crypto/x509 reads through what it is handed, and panics on a key that
+	// is not whole: a pointer to none, a curve with no point on it. A key is
+	// anything a caller has, and no shape of one is to bring the program
+	// down.
+	defer func() {
+		if recover() != nil {
+			err = errHalfKey
+		}
+	}()
+
+	written, err := x509.MarshalPKIXPublicKey(key)
+	if err != nil {
+		return sum, err //nolint:wrapcheck // wrapped by both callers
+	}
+
+	// What x509 writes it does not always read: a key of no length, a point
+	// off its curve. No certificate holds such a key, and no pin is of one.
+	if _, err = x509.ParsePKIXPublicKey(written); err != nil {
+		return sum, err //nolint:wrapcheck // wrapped by both callers
+	}
+
+	return sha256.Sum256(written), nil
+}
+
+// String is the host and the fingerprint, or the SHA-256 of each key as a
+// certificate holds one: none of them is a secret.
+func (p Pin) String() string {
+	switch {
+	case !p.set:
+		return "no pin"
+	case p.keys == "":
+		return fmt.Sprintf("%s pinned to %x", p.host, p.sum)
+	}
+
+	var sums []string
+
+	for sum := range slices.Chunk([]byte(p.keys), sha256.Size) {
+		sums = append(sums, hex.EncodeToString(sum))
+	}
+
+	return fmt.Sprintf("%s pinned to the public key %s", p.host, strings.Join(sums, ", or "))
 }
 
 // verify is the tls.Config.VerifyConnection of a pinned transport, which
@@ -88,9 +189,29 @@ func (p Pin) String() string {
 // client's side the peer's certificates are never empty, and the first is
 // the server's own.
 func (p Pin) verify(state tls.ConnectionState) error {
-	if presented := sha256.Sum256(state.PeerCertificates[0].Raw); presented != p.sum {
-		return fmt.Errorf("%w: %s is pinned to %x, and presented %x", ErrPinMismatch, p.host, p.sum, presented)
+	leaf := state.PeerCertificates[0]
+
+	if p.keys == "" {
+		if presented := sha256.Sum256(leaf.Raw); presented != p.sum {
+			return fmt.Errorf("%w: %s is pinned to %x, and presented %x", ErrPinMismatch, p.host, p.sum, presented)
+		}
+
+		return nil
 	}
 
-	return nil
+	// The key as x509 read it, written again: what is compared is the key,
+	// and not the bytes one certificate has for it.
+	presented, err := keyed(leaf.PublicKey)
+	if err != nil {
+		return fmt.Errorf("%w: %s presented a certificate whose public key cannot be read: %w",
+			ErrPinMismatch, p.host, err)
+	}
+
+	for sum := range slices.Chunk([]byte(p.keys), sha256.Size) {
+		if [sha256.Size]byte(sum) == presented {
+			return nil
+		}
+	}
+
+	return fmt.Errorf("%w: %s, and it presented the public key %x", ErrPinMismatch, p, presented)
 }

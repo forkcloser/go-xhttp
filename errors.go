@@ -1,6 +1,10 @@
 package xhttp
 
-import "errors"
+import (
+	"errors"
+
+	"github.com/forkcloser/go-xhttp/internal/trust"
+)
 
 var (
 	// ErrOffline is the error of every request through an offline transport.
@@ -36,14 +40,16 @@ var (
 	// arrive as it is, or could never match a request.
 	ErrCredential = errors.New("not a credential")
 	// ErrPin is the error of [NewPin] for what is no host, or no SHA-256
-	// fingerprint.
+	// fingerprint, and of [NewKeyPin] for what is no host, for no key, and
+	// for a key no certificate can hold.
 	ErrPin = errors.New("not a pin")
 	// ErrPinMismatch is the error of a transport that has a [Pin] when what
 	// it meets is not the pinned server: a request for another host, which
-	// is not sent, or a server that presents another certificate, with
-	// which the TLS handshake is not completed. It is the pin's own refusal
-	// and no more: the pinned certificate in the hands of a server that
-	// does not hold its key matches the pin, and fails the handshake as
+	// is not sent, or a server that presents another certificate, or one of
+	// another key under a pin from [NewKeyPin], with which the TLS
+	// handshake is not completed. It is the pin's own refusal and no more:
+	// the pinned certificate in the hands of a server that does not hold
+	// its key matches the pin, and fails the handshake as
 	// [ErrHandshakeRefused].
 	ErrPinMismatch = errors.New("not the pinned server")
 	// ErrAuthorityMismatch is the error of a transport that has an
@@ -85,5 +91,5 @@ var (
 	// than the certificate it presented on it expires; one that has an
 	// [Authority], no later than the server's does. The next request makes
 	// a new connection, with the certificates there are then.
-	ErrExpired = errors.New("the connection's certificate has expired")
+	ErrExpired = trust.ErrExpired
 )

@@ -3,16 +3,13 @@ package xhttp
 import (
 	"context"
 	"crypto/tls"
-	"crypto/x509"
-	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptrace"
-	"os"
 	"strings"
-	"sync/atomic"
-	"time"
+
+	"github.com/forkcloser/go-xhttp/internal/trust"
 )
 
 type dialer = func(ctx context.Context, network, address string) (net.Conn, error)
@@ -31,7 +28,7 @@ type presenter struct {
 	// Nil for a transport that presents nothing.
 	identity func() (*tls.Certificate, error)
 	// The zero one for a transport whose servers crypto/tls verifies.
-	authority Authority
+	authority trust.Authority
 	dial      dialer
 	shared    *tls.Config
 	// dated is unset under a Pin, where no date is consulted, the server's
@@ -53,7 +50,7 @@ func presenting(config Config, dial dialer) dialer {
 
 	return (&presenter{
 		identity:  config.Identity,
-		authority: config.Authority,
+		authority: trust.Authority(config.Authority),
 		dial:      dial,
 		shared:    shared,
 		dated:     !config.Pin.set,
@@ -66,7 +63,7 @@ func (p *presenter) connect(ctx context.Context, network, address string) (net.C
 		return nil, err
 	}
 
-	conn, own := &bounded{Conn: raw}, p.shared.Clone()
+	conn, own := trust.Bound(raw), p.shared.Clone()
 
 	if host, _, split := net.SplitHostPort(address); split == nil {
 		own.ServerName = host
@@ -82,16 +79,16 @@ func (p *presenter) connect(ctx context.Context, network, address string) (net.C
 		}
 	}
 
-	if p.authority.roots != nil {
+	if p.authority.Set() {
 		// The two together and nowhere else: the authority is what verifies,
 		// in place of crypto/tls, which calls VerifyConnection whatever the
 		// other is set to. The tls.Config they are not set on verifies as
 		// any does.
 		own.InsecureSkipVerify = true // #nosec G402 -- VerifyConnection holds every handshake to the authority
 		own.VerifyConnection = func(state tls.ConnectionState) error {
-			refusal := p.authority.verify(state)
+			refusal := p.authority.Verify(state.PeerCertificates, trust.Server, ErrAuthorityMismatch)
 			if refusal == nil {
-				conn.until(state.PeerCertificates[0].NotAfter)
+				conn.Until(state.PeerCertificates[0].NotAfter)
 			}
 
 			return refusal
@@ -135,7 +132,7 @@ func failed(ctx context.Context, err error) {
 
 // present asks identity for the certificate of one handshake, and has conn
 // end when that certificate does.
-func present(identity func() (*tls.Certificate, error), conn *bounded, dated bool) (*tls.Certificate, error) {
+func present(identity func() (*tls.Certificate, error), conn *trust.Bounded, dated bool) (*tls.Certificate, error) {
 	certificate, err := identity()
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrIdentity, err)
@@ -149,113 +146,14 @@ func present(identity func() (*tls.Certificate, error), conn *bounded, dated boo
 		return certificate, nil
 	}
 
-	leaf := certificate.Leaf
-	if leaf == nil {
-		if leaf, err = x509.ParseCertificate(certificate.Certificate[0]); err != nil {
-			return nil, fmt.Errorf("%w: %w", ErrIdentity, err)
-		}
+	leaf, err := trust.Leaf(certificate)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrIdentity, err)
 	}
 
-	conn.until(leaf.NotAfter)
+	conn.Until(leaf.NotAfter)
 
 	return certificate, nil
-}
-
-// bounded is a connection under TLS that ends no later than a time it is
-// given once it is known: the end of a certificate it was authenticated
-// with. net/http has no greatest age for a connection; a deadline on the
-// connection under it is one, and ends a read that waits as it ends an
-// exchange that is under way.
-type bounded struct {
-	net.Conn
-
-	// Nil while nothing bounds the connection.
-	end atomic.Pointer[time.Time]
-	// reads and writes are set while the deadline a read, or a write, is
-	// under is that end, and no sooner one that someone set.
-	reads, writes atomic.Bool
-}
-
-func (b *bounded) Read(into []byte) (int, error) {
-	read, err := b.Conn.Read(into)
-
-	return read, b.ended(err, &b.reads)
-}
-
-func (b *bounded) Write(from []byte) (int, error) {
-	written, err := b.Conn.Write(from)
-
-	return written, b.ended(err, &b.writes)
-}
-
-func (b *bounded) SetDeadline(deadline time.Time) error {
-	within, last := b.within(deadline)
-
-	b.reads.Store(last)
-	b.writes.Store(last)
-
-	return b.Conn.SetDeadline(within) //nolint:wrapcheck // the connection's own error, unchanged
-}
-
-func (b *bounded) SetReadDeadline(deadline time.Time) error {
-	within, last := b.within(deadline)
-
-	b.reads.Store(last)
-
-	return b.Conn.SetReadDeadline(within) //nolint:wrapcheck // the connection's own error, unchanged
-}
-
-func (b *bounded) SetWriteDeadline(deadline time.Time) error {
-	within, last := b.within(deadline)
-
-	b.writes.Store(last)
-
-	return b.Conn.SetWriteDeadline(within) //nolint:wrapcheck // the connection's own error, unchanged
-}
-
-// until has the connection end at end, unless it ends sooner already.
-func (b *bounded) until(end time.Time) {
-	for {
-		was := b.end.Load()
-		if was != nil && !end.Before(*was) {
-			return
-		}
-
-		if b.end.CompareAndSwap(was, &end) {
-			b.reads.Store(true)
-			b.writes.Store(true)
-
-			_ = b.Conn.SetDeadline(end)
-
-			return
-		}
-	}
-}
-
-// within is a deadline someone sets, and never one past the connection's
-// end: crypto/tls sets its own when it closes. It reports whether what it
-// returns is that end.
-func (b *bounded) within(deadline time.Time) (time.Time, bool) {
-	if end := b.end.Load(); end != nil && (deadline.IsZero() || !deadline.Before(*end)) {
-		return *end, true
-	}
-
-	return deadline, false
-}
-
-// ended is err, or ErrExpired when err is the connection's end having come:
-// a deadline that passed while the one in force, which last tells, was that
-// end. Not by the clock: a deadline is kept on another clock than the one
-// time.Now reads, and passes a moment before that one says so.
-func (b *bounded) ended(err error, last *atomic.Bool) error {
-	if err == nil || !errors.Is(err, os.ErrDeadlineExceeded) || !last.Load() {
-		return err
-	}
-
-	// No timeout to a caller, who would wait and ask again of a connection
-	// that has gone: crypto/tls keeps an error that is none as the
-	// connection's last.
-	return fmt.Errorf("%w: at %s", ErrExpired, b.end.Load().UTC().Format(time.RFC3339))
 }
 
 // hint is the key of what RoundTrip tells a presenter of a request: net/http

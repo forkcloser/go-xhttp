@@ -18,8 +18,9 @@ type Config struct {
 	// name; the system's when nil.
 	Roots *x509.CertPool
 	// Pin, when it is not the zero Pin, makes the transport one server's:
-	// it trusts that server by the fingerprint of its certificate, in place
-	// of any authority, and fails a request for any other host with
+	// it trusts that server by the fingerprint of its certificate, or by
+	// its public key ([NewKeyPin]), in place of any authority, and fails a
+	// request for any other host with
 	// [ErrPinMismatch]. Such a transport takes no proxy, the environment's
 	// included, and NewTransport panics when Roots, Authority, Proxy or
 	// Cleartext is set too.
