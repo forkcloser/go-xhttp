@@ -55,7 +55,10 @@ type Config struct {
 	// Proxy picks a request's proxy; http.ProxyFromEnvironment when nil,
 	// which net/http reads once for the process. A proxy whose URL holds
 	// credentials is reached over https only, or the request fails with
-	// [ErrCleartext], unless Cleartext.
+	// [ErrCleartext], unless Cleartext. But a proxy on this host: one
+	// whose URL names a loopback address, 127.0.0.1 or [::1] for instance,
+	// is sent its credentials however it is reached, as they cross no
+	// network. The name localhost is not such an address.
 	Proxy func(*http.Request) (*url.URL, error)
 	// StallTimeout is how long the server may stay silent: before it takes
 	// more of the request's body, before its response begins once the
@@ -71,8 +74,8 @@ type Config struct {
 	// when empty.
 	UserAgent string
 	// Cleartext sends a request that is not https, and a proxy's
-	// credentials over a connection that is not. Without it, either fails
-	// the request with [ErrCleartext].
+	// credentials over a connection that is not, to another host. Without
+	// it, either fails the request with [ErrCleartext].
 	Cleartext bool
 	// Offline fails every request with [ErrOffline], before anything is
 	// dialed.

@@ -21,7 +21,7 @@ client.Transport = retry.NewTransport(client.Transport, retry.Options{Retries: 3
 | Protection | The zero `Config` | Asked for by name |
 |---|---|---|
 | Scheme | https only, `ErrCleartext` otherwise | `Config.Cleartext` |
-| Proxy | the environment's; credentials for it over https only, `ErrCleartext` otherwise | `Config.Proxy`, `Config.Cleartext` |
+| Proxy | the environment's; credentials for it over https only, or to a loopback address (`127.0.0.1`, `[::1]`; not the name `localhost`), `ErrCleartext` otherwise | `Config.Proxy`, `Config.Cleartext` |
 | Trust | the system's roots | `Config.Roots`; or `Config.Pin`, one server by its certificate's fingerprint and no other host, `ErrPinMismatch` otherwise; or `Config.Authority`, the servers of an authority of your own by the URI in their certificates, `ErrAuthorityMismatch` otherwise |
 | TLS | `HybridOnly`: TLS 1.3, post-quantum hybrid key exchanges only | `Config.TLS`: `Classical`, `Legacy`, for the whole transport |
 | Silent server | a request the server stops taking for a minute, a response that has not begun a minute after the request was sent, or a read of its body that waits a minute for a byte, fails with `ErrStalled` | `Config.StallTimeout`, negative to wait for ever |
