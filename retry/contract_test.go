@@ -22,7 +22,7 @@ package retry_test
 //     transport gave it: the response whatever the status, or the error
 //     unchanged. That is when no retry is left, when Retry-After asks for
 //     more than MaxBackoff, when the context is done already or its deadline
-//     falls before the wait would end, and when GetBody fails;
+//     falls no later than the wait would end, and when GetBody fails;
 //   - a response given up on to wait is closed and not read: what the
 //     server has yet to send of it is not waited for. A context cancelled
 //     during the wait ends it, and the error is the context's, holding the
@@ -614,8 +614,9 @@ func TestALookupThatMayPassIsTriedAgain(t *testing.T) {
 
 // TestADoneContextIsNotRetried: an attempt that ended under a context that
 // is done is the last, and its answer comes back; a deadline that leaves
-// room ends nothing; a wait the deadline would cut is not begun, and the
-// answer in hand comes back; a cancel during a wait ends the wait. It runs on
+// room ends nothing; a wait the deadline would cut, or would end with, is
+// not begun, and the answer in hand comes back; a cancel during a wait ends
+// the wait. It runs on
 // testing/synctest's clock, where the cancel falls inside the wait whatever
 // the machine is busy with, and the times are exact.
 func TestADoneContextIsNotRetried(t *testing.T) {
@@ -677,6 +678,37 @@ func TestADoneContextIsNotRetried(t *testing.T) {
 				resp,
 				err,
 				len(base.attempts()),
+			)
+		}
+
+		_ = resp.Body.Close()
+
+		// A deadline that falls as the wait would end: a Retry-After of
+		// MaxBackoff is a wait of that and no more, and the wait is not begun.
+		base = &scripted{script: failing(4, answer{
+			status: http.StatusServiceUnavailable,
+			header: http.Header{"Retry-After": {"60"}},
+		})}
+
+		exact, reached := context.WithTimeout(t.Context(), time.Minute)
+		defer reached()
+
+		req, err = http.NewRequestWithContext(exact, http.MethodGet, "https://server.test/", http.NoBody)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		began := time.Now()
+
+		resp, err = retry.NewTransport(base, retry.Options{Retries: 3, MaxBackoff: time.Minute}).RoundTrip(req)
+		if err != nil || resp.StatusCode != http.StatusServiceUnavailable ||
+			len(base.attempts()) != 1 || time.Since(began) != 0 {
+			t.Fatalf(
+				"under a deadline that falls as the wait would end: %v, %v after %d attempts in %v; want the 503, at once",
+				resp,
+				err,
+				len(base.attempts()),
+				time.Since(began),
 			)
 		}
 
