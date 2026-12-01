@@ -47,8 +47,8 @@
 // makes an error of a response; the status is the caller's to read, as with
 // any http.RoundTripper. That holds whenever a request is not sent again:
 // no retry is left, the server asks for too long a wait, the context is done
-// or its deadline falls before the wait would end, or the body cannot be
-// read again after all.
+// or its deadline falls no later than the wait would end, or the body cannot
+// be read again after all.
 //
 // One case is an error of this package's making. A response that is to be
 // retried is closed before the wait, and what the server had yet to send of
@@ -69,7 +69,8 @@
 // longer: the wait is what it asks and up to a quarter more, at random and
 // for the same reason, and MaxBackoff at most. A server that asks for more
 // than MaxBackoff is not asked again, and its response comes back. A wait
-// that would outlast the context's deadline is not begun.
+// that would not end before the context's deadline is not begun: a retry
+// sent as its deadline falls is answered by the deadline.
 //
 // A retry is a log/slog record at the debug level, with the method, the host
 // and the cause: the status, or the attempt's error. The package writes

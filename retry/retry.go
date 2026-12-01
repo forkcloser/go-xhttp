@@ -184,9 +184,10 @@ func (t *transport) wait(req *http.Request, resp *http.Response, err error, retr
 
 	wait := max(asked, t.backoffBefore(retry))
 
-	// A wait the context's deadline would cut is not begun: the answer in
-	// hand is worth more than the deadline's error at the end of it.
-	if deadline, bounded := req.Context().Deadline(); bounded && time.Until(deadline) < wait {
+	// A wait the context's deadline would cut is not begun, nor one that
+	// ends as the deadline falls: the answer in hand is worth more than the
+	// deadline's error at the end of it.
+	if deadline, bounded := req.Context().Deadline(); bounded && time.Until(deadline) <= wait {
 		return 0, false
 	}
 
