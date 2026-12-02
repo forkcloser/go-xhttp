@@ -209,7 +209,35 @@ jittered backoff, obeys `Retry-After` up to `Options.MaxBackoff`, and returns
 the last attempt's response whatever its status: the status is the caller's
 to read, as with any `http.RoundTripper`.
 
+## Limits
+
+A client asks a server no faster than it should, and for no more at once,
+with the two functions of `limit`, each around any `http.RoundTripper`:
+
+```go
+import "github.com/forkcloser/go-xhttp/limit"
+
+client := xhttp.NewClient(xhttp.Config{})
+transport := limit.Spaced(client.Transport, time.Minute/100)
+transport = retry.NewTransport(transport, retry.Options{Retries: 3})
+client.Transport = limit.Parallel(transport, 8)
+```
+
+- `limit.Spaced` gives its base the requests an interval apart at least, with
+  no burst after an idle stretch. Under the retries, every attempt is spaced.
+- `limit.Parallel` carries a count of requests at once at most. A request has
+  its place until its response's body is read to its end, fails a read, or is
+  closed, so a download counts for as long as it lasts. Around the retries, a
+  request keeps its place through all of its attempts. A body that is neither
+  read to its end nor closed keeps its place, as it keeps its connection.
+- A request that waits for either gives up when its context is done, with the
+  context's cause; it was not sent, and the others wait no longer for it.
+
+A limit is its transport's, whatever the host: a program with a limit for
+each server makes a transport for each.
+
 The package docs hold the whole contract: `go doc github.com/forkcloser/go-xhttp`,
+`go doc github.com/forkcloser/go-xhttp/limit`,
 `go doc github.com/forkcloser/go-xhttp/listen` and
 `go doc github.com/forkcloser/go-xhttp/retry`.
 
