@@ -8,6 +8,7 @@ package retry_test
 
 import (
 	"io"
+	"math"
 	"net/http"
 	"slices"
 	"strconv"
@@ -568,6 +569,246 @@ func TestTheDefaults(t *testing.T) {
 		case again && (len(waited[0]) != 1 || waited[0][0] < asked || waited[0][0] > longest):
 			t.Errorf("with no MaxBackoff named, a Retry-After of %v: waits %v, want one from that to %v",
 				asked, waited[0], longest)
+		}
+	}
+}
+
+// delays is what Delay gives several hundred times, for one retry after one
+// answer, which have all to be obeyed.
+func delays(t *testing.T, options retry.Options, nth int, resp *http.Response) []time.Duration {
+	t.Helper()
+
+	const rounds = 500
+
+	waits := make([]time.Duration, 0, rounds)
+
+	for range rounds {
+		wait, obeyed := options.Delay(nth, resp)
+		if !obeyed {
+			t.Fatalf("Delay(%d) of %+v is not obeyed", nth, options)
+		}
+
+		waits = append(waits, wait)
+	}
+
+	return waits
+}
+
+// asking is the header of a response that asks, with Retry-After, for value.
+func asking(value string) http.Header {
+	return http.Header{"Retry-After": {value}}
+}
+
+// TestDelayIsTheTransportsWait: Delay draws what a transport of the same
+// Options waits, the cases of TestBackoff, TestBackoffAtTheEdges,
+// TestARetryAfterIsSpread, TestTheLongerOfBackoffAndRetryAfterIsWaited and
+// TestTheDefaults over again, with nothing sent.
+func TestDelayIsTheTransportsWait(t *testing.T) {
+	t.Parallel()
+
+	const (
+		first   = 40 * time.Millisecond
+		longest = 100 * time.Millisecond
+		largest = time.Duration(1<<63 - 1)
+	)
+
+	options := retry.Options{Backoff: first, MaxBackoff: longest}
+
+	drawn(t, "retry 1", delays(t, options, 1, nil), 30*time.Millisecond, 50*time.Millisecond)
+	drawn(t, "retry 2", delays(t, options, 2, nil), 60*time.Millisecond, longest)
+	drawn(t, "retry 3", delays(t, options, 3, nil), 75*time.Millisecond, longest)
+	drawn(t, "retry 80", delays(t, options, 80, nil), 75*time.Millisecond, longest)
+	drawn(t, "the last retry there is", delays(t, options, math.MaxInt, nil), 75*time.Millisecond, longest)
+
+	drawn(t, "no Backoff named", delays(t, retry.Options{}, 1, nil), 375*time.Millisecond, 625*time.Millisecond)
+	drawn(t, "no MaxBackoff named", delays(t, retry.Options{Backoff: time.Hour}, 1, nil),
+		22500*time.Millisecond, 30*time.Second)
+	drawn(
+		t,
+		"a Backoff past MaxBackoff",
+		delays(t, retry.Options{Backoff: time.Hour, MaxBackoff: longest}, 1, nil),
+		75*time.Millisecond,
+		longest,
+	)
+	drawn(t, "the largest MaxBackoff", delays(t, retry.Options{Backoff: first, MaxBackoff: largest}, 2, nil),
+		60*time.Millisecond, 100*time.Millisecond)
+
+	// What a response asks for, when that is longer than the backoff, and
+	// whatever its status: the status is the caller's to have read.
+	options = retry.Options{Backoff: time.Millisecond, MaxBackoff: time.Minute}
+
+	for _, status := range []int{http.StatusServiceUnavailable, http.StatusOK, http.StatusNotFound, 0} {
+		name := "a Retry-After of four seconds, with a " + strconv.Itoa(status)
+
+		drawn(
+			t,
+			name,
+			delays(t, options, 1, &http.Response{StatusCode: status, Header: asking("4")}),
+			4*time.Second,
+			5*time.Second,
+		)
+	}
+
+	drawn(
+		t,
+		"a Retry-After near MaxBackoff",
+		delays(t, options, 1, &http.Response{StatusCode: http.StatusTooManyRequests, Header: asking("50")}),
+		50*time.Second,
+		time.Minute,
+	)
+
+	options = retry.Options{Backoff: 8 * time.Second, MaxBackoff: time.Minute}
+
+	drawn(
+		t,
+		"a Retry-After under the backoff",
+		delays(t, options, 1, &http.Response{StatusCode: http.StatusTooManyRequests, Header: asking("1")}),
+		6*time.Second,
+		10*time.Second,
+	)
+	drawn(
+		t,
+		"a Retry-After under the second backoff",
+		delays(t, options, 2, &http.Response{StatusCode: http.StatusTooManyRequests, Header: asking("1")}),
+		12*time.Second,
+		20*time.Second,
+	)
+
+	// A response that asks for nothing is a wait of the backoff's, as an
+	// attempt that failed is; so is one with no header at all.
+	for name, resp := range map[string]*http.Response{
+		"no Retry-After": {StatusCode: http.StatusServiceUnavailable, Header: http.Header{}},
+		"no header":      {StatusCode: http.StatusServiceUnavailable},
+		"words":          {StatusCode: http.StatusServiceUnavailable, Header: asking("later")},
+	} {
+		drawn(t, name, delays(t, options, 1, resp), 6*time.Second, 10*time.Second)
+	}
+}
+
+// TestDelayIsNotObeyedPastMaxBackoff: a response that asks for longer than
+// MaxBackoff gets no wait, and the false a transport gives the request up
+// on; one that asks for MaxBackoff gets it, and not a moment more.
+func TestDelayIsNotObeyedPastMaxBackoff(t *testing.T) {
+	t.Parallel()
+
+	const longest = 2 * time.Second
+
+	options := retry.Options{Backoff: time.Millisecond, MaxBackoff: longest}
+
+	synctest.Test(t, func(t *testing.T) {
+		// From a whole second, as in TestRetryAfter.
+		time.Sleep(time.Until(time.Now().Truncate(time.Second).Add(time.Second)))
+
+		in := func(wait time.Duration) string { return time.Now().Add(wait).UTC().Format(http.TimeFormat) }
+
+		for value, want := range map[string]struct {
+			wait   time.Duration
+			obeyed bool
+		}{
+			"2":              {longest, true},
+			"3":              {0, false},
+			"3600":           {0, false},
+			in(longest):      {longest, true},
+			in(3 * longest):  {0, false},
+			in(-time.Second): {time.Millisecond, true},
+		} {
+			for _, nth := range []int{1, 7} {
+				wait, obeyed := options.Delay(
+					nth,
+					&http.Response{StatusCode: http.StatusTooManyRequests, Header: asking(value)},
+				)
+
+				// The backoff's own wait, where the header asks for none.
+				within := wait == want.wait || want.wait == time.Millisecond && wait > 0 && wait < longest
+
+				if obeyed != want.obeyed || !within {
+					t.Errorf("Delay(%d) after a Retry-After of %q = %v, %t; want %v, %t",
+						nth, value, wait, obeyed, want.wait, want.obeyed)
+				}
+			}
+		}
+	})
+
+	// With no MaxBackoff named, the 30 seconds of the default.
+	for value, want := range map[string]bool{"30": true, "31": false} {
+		if _, obeyed := (retry.Options{}).Delay(
+			1,
+			&http.Response{StatusCode: http.StatusServiceUnavailable, Header: asking(value)},
+		); obeyed != want {
+			t.Errorf("with no MaxBackoff named, a Retry-After of %s is obeyed: %t, want %t", value, obeyed, want)
+		}
+	}
+}
+
+// TestDelayHasNoPartInWhetherToSendAgain: Retries and Statuses change no
+// wait, and a wait is given for a retry past Retries.
+func TestDelayHasNoPartInWhetherToSendAgain(t *testing.T) {
+	t.Parallel()
+
+	for name, options := range map[string]retry.Options{
+		"no Retries":           {Backoff: 8 * time.Second, MaxBackoff: time.Minute},
+		"one retry":            {Retries: 1, Backoff: 8 * time.Second, MaxBackoff: time.Minute},
+		"a status of its own":  {Backoff: 8 * time.Second, MaxBackoff: time.Minute, Statuses: []int{404}},
+		"the largest Retries":  {Retries: math.MaxInt, Backoff: 8 * time.Second, MaxBackoff: time.Minute},
+		"statuses and retries": {Retries: 3, Backoff: 8 * time.Second, MaxBackoff: time.Minute, Statuses: []int{429}},
+	} {
+		drawn(
+			t,
+			name,
+			delays(t, options, 2, &http.Response{StatusCode: http.StatusServiceUnavailable, Header: asking("1")}),
+			12*time.Second,
+			20*time.Second,
+		)
+	}
+}
+
+// TestDelayRefusesWhatHasNoMeaning: a retry below the first and a negative
+// wait, in Delay's own name; and nothing of what it does not read.
+func TestDelayRefusesWhatHasNoMeaning(t *testing.T) {
+	t.Parallel()
+
+	refusal := func(options retry.Options, nth int) (said any) {
+		defer func() { said = recover() }()
+
+		options.Delay(nth, nil)
+
+		return nil
+	}
+
+	for name, call := range map[string]struct {
+		options retry.Options
+		nth     int
+	}{
+		"retry 0":                   {retry.Options{}, 0},
+		"retry -1":                  {retry.Options{}, -1},
+		"the most negative retry":   {retry.Options{}, math.MinInt},
+		"a negative Backoff":        {retry.Options{Backoff: -1}, 1},
+		"a negative MaxBackoff":     {retry.Options{MaxBackoff: -1}, 1},
+		"the most negative Backoff": {retry.Options{Backoff: math.MinInt64, MaxBackoff: time.Second}, 1},
+	} {
+		if said, worded := refusal(call.options, call.nth).(string); !worded ||
+			!strings.HasPrefix(said, "retry: Delay ") {
+			t.Errorf("%s: Delay panicked with %q, want a refusal in its name", name, said)
+		}
+	}
+
+	for name, call := range map[string]struct {
+		options retry.Options
+		nth     int
+	}{
+		"the zero Options":     {retry.Options{}, 1},
+		"a nanosecond of each": {retry.Options{Backoff: 1, MaxBackoff: 1}, 1},
+		"the largest of each": {
+			retry.Options{Retries: math.MaxInt, Backoff: math.MaxInt64, MaxBackoff: math.MaxInt64},
+			math.MaxInt,
+		},
+		// What NewTransport refuses and Delay does not read.
+		"a negative Retries":           {retry.Options{Retries: -1}, 1},
+		"a status no response has":     {retry.Options{Statuses: []int{99, 1000}}, 1},
+		"statuses at the edges of all": {retry.Options{Statuses: []int{100, 999}}, 1},
+	} {
+		if said := refusal(call.options, call.nth); said != nil {
+			t.Errorf("%s: Delay panicked: %v", name, said)
 		}
 	}
 }

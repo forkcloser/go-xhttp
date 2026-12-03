@@ -221,6 +221,11 @@ client.Transport = retry.NewTransport(client.Transport, options)
 req.Header["Idempotency-Key"] = nil
 ```
 
+A caller that sends again in its own time, a queue emptied at intervals for
+one, asks `Options.Delay` for the wait a transport would make: the longer of
+the backoff before that retry and of what the response's `Retry-After` asks,
+and false when the response asks for longer than `Options.MaxBackoff`.
+
 ## Limits
 
 A client asks a server no faster than it should, and for no more at once,

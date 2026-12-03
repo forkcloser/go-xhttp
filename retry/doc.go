@@ -86,6 +86,13 @@
 // that would not end before the context's deadline is not begun: a retry
 // sent as its deadline falls is answered by the deadline.
 //
+// [Options.Delay] gives that wait to a caller that sends again in its own
+// time and not within one request: a queue emptied at intervals, which owes
+// a server that turned one round away the same wait before the next. A
+// deadline is that caller's to mind: Delay is given no context.
+//
+//	wait, ok := options.Delay(failures, resp)
+//
 // A retry is a log/slog record at the debug level, with the method, the host
 // and the cause: the status, or the attempt's error. The package writes
 // neither the path nor the query, and of an error net/http's client worded,

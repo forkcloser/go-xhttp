@@ -66,10 +66,9 @@ func NewTransport(base http.RoundTripper, options Options) http.RoundTripper {
 	}
 
 	made := &transport{
-		base:       base,
-		retries:    options.Retries,
-		backoff:    options.Backoff,
-		maxBackoff: options.MaxBackoff,
+		base:    base,
+		retries: options.Retries,
+		waits:   options.waits(),
 		// A copy: the caller's slice is the caller's to write to.
 		statuses: slices.Clone(options.Statuses),
 	}
@@ -81,23 +80,62 @@ func NewTransport(base http.RoundTripper, options Options) http.RoundTripper {
 		}
 	}
 
-	if made.backoff == 0 {
-		made.backoff = defaultBackoff
+	return made
+}
+
+// Delay is how long a transport made of these Options waits before the
+// given retry, the first being 1, after an attempt that resp answered, or
+// one that failed when resp is nil: the wait of the package doc, drawn anew
+// at each call. When resp asks, with Retry-After, for longer than
+// MaxBackoff, ok is false and there is no wait: a transport does not send
+// again then.
+//
+// It is for a caller that sends again in its own time, a queue emptied at
+// intervals for one, and owes a server the same waits. Whether there is
+// anything to send again is that caller's to know: Retries, Statuses and
+// the status of resp have no part in the wait, and are not read.
+//
+// Delay panics on a retry below 1, and on a negative Backoff or MaxBackoff.
+func (o Options) Delay(retry int, resp *http.Response) (wait time.Duration, ok bool) {
+	if retry < 1 || o.Backoff < 0 || o.MaxBackoff < 0 {
+		panic(fmt.Sprintf(
+			"retry: Delay needs a retry from 1, the first, and no negative wait, and was given retry %d, Backoff %v, MaxBackoff %v",
+			retry,
+			o.Backoff,
+			o.MaxBackoff,
+		))
 	}
 
-	if made.maxBackoff == 0 {
-		made.maxBackoff = defaultMaxBackoff
+	return o.waits().before(retry, resp)
+}
+
+// waits are the waits of Options whose own are not negative: what they name,
+// or the default.
+func (o Options) waits() waits {
+	made := waits{first: o.Backoff, longest: o.MaxBackoff}
+
+	if made.first == 0 {
+		made.first = defaultBackoff
+	}
+
+	if made.longest == 0 {
+		made.longest = defaultMaxBackoff
 	}
 
 	return made
 }
 
 type transport struct {
-	base       http.RoundTripper
-	retries    int
-	backoff    time.Duration
-	maxBackoff time.Duration
-	statuses   []int
+	base     http.RoundTripper
+	retries  int
+	waits    waits
+	statuses []int
+}
+
+// waits are the first and the longest wait before a retry.
+type waits struct {
+	first   time.Duration
+	longest time.Duration
 }
 
 // RoundTrip implements http.RoundTripper.
@@ -180,8 +218,6 @@ func (t *transport) CloseIdleConnections() {
 // wait is how long to wait before sending req again after an attempt that
 // ended in resp or err, and whether to send it again at all.
 func (t *transport) wait(req *http.Request, resp *http.Response, err error, retry int) (time.Duration, bool) {
-	var asked time.Duration
-
 	switch {
 	// A context that is done already: the answer in hand, whatever it is.
 	case req.Context().Err() != nil:
@@ -190,25 +226,20 @@ func (t *transport) wait(req *http.Request, resp *http.Response, err error, retr
 		if permanent(err) || !idempotent(req) && !unsent(err) {
 			return 0, false
 		}
+
+		// An attempt that failed has no answer to read, whatever its base
+		// gave with the error: net/http's client drops such a response.
+		resp = nil
 	// No response and no error is a base that broke its contract: its
 	// answer goes back as it is.
 	case resp == nil || !idempotent(req) || !slices.Contains(t.statuses, resp.StatusCode):
 		return 0, false
-	default:
-		var obeyed bool
-
-		if asked, obeyed = retryAfter(resp.Header.Get("Retry-After"), t.maxBackoff); !obeyed {
-			return 0, false
-		}
 	}
 
-	// What was asked, and up to a quarter more: the clients a server sent
-	// away together would otherwise come back together.
-	const most = 1.25
-
-	asked = t.between(float64(asked), most*float64(asked))
-
-	wait := max(asked, t.backoffBefore(retry))
+	wait, obeyed := t.waits.before(retry, resp)
+	if !obeyed {
+		return 0, false
+	}
 
 	// A wait the context's deadline would cut is not begun, nor one that
 	// ends as the deadline falls: the answer in hand is worth more than the
@@ -220,15 +251,38 @@ func (t *transport) wait(req *http.Request, resp *http.Response, err error, retr
 	return wait, true
 }
 
-// backoffBefore is the wait before the given retry, the first being 1.
-func (t *transport) backoffBefore(retry int) time.Duration {
-	wait := min(t.backoff, t.maxBackoff)
+// before is the wait before the given retry, the first being 1, after an
+// attempt that resp answered, if one did: the longer of what resp asks for
+// and of the backoff. It is false when resp asks for longer than is obeyed.
+func (w waits) before(retry int, resp *http.Response) (time.Duration, bool) {
+	var asked time.Duration
+
+	if resp != nil {
+		var obeyed bool
+
+		if asked, obeyed = retryAfter(resp.Header.Get("Retry-After"), w.longest); !obeyed {
+			return 0, false
+		}
+	}
+
+	// What was asked, and up to a quarter more: the clients a server sent
+	// away together would otherwise come back together.
+	const most = 1.25
+
+	asked = w.between(float64(asked), most*float64(asked))
+
+	return max(asked, w.backoff(retry)), true
+}
+
+// backoff is the backoff's wait before the given retry, the first being 1.
+func (w waits) backoff(retry int) time.Duration {
+	wait := min(w.first, w.longest)
 
 	for range retry - 1 {
 		// Compared before it is doubled: a wait near the largest duration
 		// would double into a negative one.
-		if wait >= t.maxBackoff/2 {
-			wait = t.maxBackoff
+		if wait >= w.longest/2 {
+			wait = w.longest
 
 			break
 		}
@@ -238,21 +292,21 @@ func (t *transport) backoffBefore(retry int) time.Duration {
 
 	const least, most = 0.75, 1.25
 
-	return t.between(least*float64(wait), most*float64(wait))
+	return w.between(least*float64(wait), most*float64(wait))
 }
 
 // between is a wait drawn evenly from low to high, or to MaxBackoff when that
 // is less. The bound comes before the draw: a draw cut at MaxBackoff
 // afterwards leaves every wait that was past it exactly on it.
-func (t *transport) between(low, high float64) time.Duration {
-	high = min(high, float64(t.maxBackoff))
+func (w waits) between(low, high float64) time.Duration {
+	high = min(high, float64(w.longest))
 
 	drawn := low + (high-low)*rand.Float64() // #nosec G404 -- a jitter, not a secret
 
 	// Compared before it is converted: past the largest duration the
 	// conversion is not defined.
-	if drawn >= float64(t.maxBackoff) {
-		return t.maxBackoff
+	if drawn >= float64(w.longest) {
+		return w.longest
 	}
 
 	return time.Duration(drawn)
