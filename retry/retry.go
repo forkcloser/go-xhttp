@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -34,12 +35,17 @@ type Options struct {
 	// MaxBackoff is the longest wait before a retry, and the longest
 	// Retry-After obeyed. Zero is 30 seconds.
 	MaxBackoff time.Duration
+	// Statuses are the response statuses a request is sent again for,
+	// which a protocol that names its own sets. None is 408, 429, 500,
+	// 502, 503 and 504.
+	Statuses []int
 }
 
 // NewTransport returns a transport that carries each request through base,
 // and again as the package doc says. Its CloseIdleConnections forwards to
-// base. It panics on a nil base, and on Options with a negative field: a
-// count or a wait below zero has no meaning to give.
+// base. It panics on a nil base, and on Options with a negative field or a
+// status that is not from 100 to 999: a count or a wait below zero has no
+// meaning to give, and no response has such a status.
 func NewTransport(base http.RoundTripper, options Options) http.RoundTripper {
 	if base == nil {
 		panic("retry: NewTransport needs a transport to carry the attempts")
@@ -49,11 +55,30 @@ func NewTransport(base http.RoundTripper, options Options) http.RoundTripper {
 		panic(fmt.Sprintf("retry: NewTransport needs Options with no negative field, and was given %+v", options))
 	}
 
+	// The bounds net/http holds a server's own WriteHeader to.
+	const lowest, highest = 100, 999
+
+	for _, status := range options.Statuses {
+		if status < lowest || status > highest {
+			panic(fmt.Sprintf("retry: NewTransport needs statuses from %d to %d, and was given %d",
+				lowest, highest, status))
+		}
+	}
+
 	made := &transport{
 		base:       base,
 		retries:    options.Retries,
 		backoff:    options.Backoff,
 		maxBackoff: options.MaxBackoff,
+		// A copy: the caller's slice is the caller's to write to.
+		statuses: slices.Clone(options.Statuses),
+	}
+
+	if len(made.statuses) == 0 {
+		made.statuses = []int{
+			http.StatusRequestTimeout, http.StatusTooManyRequests, http.StatusInternalServerError,
+			http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout,
+		}
 	}
 
 	if made.backoff == 0 {
@@ -72,6 +97,7 @@ type transport struct {
 	retries    int
 	backoff    time.Duration
 	maxBackoff time.Duration
+	statuses   []int
 }
 
 // RoundTrip implements http.RoundTripper.
@@ -166,7 +192,7 @@ func (t *transport) wait(req *http.Request, resp *http.Response, err error, retr
 		}
 	// No response and no error is a base that broke its contract: its
 	// answer goes back as it is.
-	case resp == nil || !idempotent(req) || !unavailable(resp.StatusCode):
+	case resp == nil || !idempotent(req) || !slices.Contains(t.statuses, resp.StatusCode):
 		return 0, false
 	default:
 		var obeyed bool
@@ -303,17 +329,6 @@ func idempotent(req *http.Request) bool {
 		_, legacy := req.Header["X-Idempotency-Key"]
 
 		return key || legacy
-	}
-}
-
-// unavailable reports a status that says the server could not answer now.
-func unavailable(status int) bool {
-	switch status {
-	case http.StatusRequestTimeout, http.StatusTooManyRequests, http.StatusInternalServerError,
-		http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
-		return true
-	default:
-		return false
 	}
 }
 

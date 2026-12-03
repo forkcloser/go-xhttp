@@ -7,9 +7,11 @@ package retry_test
 // are on testing/synctest's clock, where they are exact and take no time.
 
 import (
+	"io"
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -71,38 +73,136 @@ func TestMethods(t *testing.T) {
 }
 
 // TestStatuses: of every status, the six that say the server could not
-// answer now are asked again.
+// answer now are asked again; or, of Options that name their own, those and
+// no other.
 func TestStatuses(t *testing.T) {
 	t.Parallel()
 
-	again := []int{
+	six := []int{
 		http.StatusRequestTimeout, http.StatusTooManyRequests, http.StatusInternalServerError,
 		http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout,
 	}
 
-	for status := 100; status <= 599; status++ {
-		base := &scripted{script: failing(1, answer{status: status})}
+	for name, named := range map[string]struct {
+		statuses []int
+		again    []int
+	}{
+		"no Statuses":               {nil, six},
+		"Statuses of none":          {[]int{}, six},
+		"four of the six":           {[]int{429, 502, 503, 504}, []int{429, 502, 503, 504}},
+		"one that is not of them":   {[]int{425}, []int{425}},
+		"one of them and one not":   {[]int{503, 404}, []int{503, 404}},
+		"the same one twice":        {[]int{503, 503}, []int{503}},
+		"the first and last of all": {[]int{100, 999}, []int{100, 999}},
+	} {
+		options := quick(1)
+		options.Statuses = named.statuses
 
-		got, err := send(t, base, quick(1), http.MethodGet, nil)
+		for _, status := range append(seq(100, 599), 999) {
+			base := &scripted{script: failing(1, answer{status: status})}
+
+			got, err := send(t, base, options, http.MethodGet, nil)
+			if err != nil {
+				t.Fatalf("%s, status %d: %v", name, status, err)
+			}
+
+			want, attempts := status, 1
+			if slices.Contains(named.again, status) {
+				want, attempts = http.StatusOK, 2
+			}
+
+			if got != want || len(base.attempts()) != attempts {
+				t.Errorf(
+					"%s, status %d: %d after %d attempts; want %d after %d",
+					name,
+					status,
+					got,
+					len(base.attempts()),
+					want,
+					attempts,
+				)
+			}
+		}
+	}
+}
+
+// seq is every number from first to last.
+func seq(first, last int) []int {
+	numbers := make([]int, 0, last-first+1)
+
+	for number := first; number <= last; number++ {
+		numbers = append(numbers, number)
+	}
+
+	return numbers
+}
+
+// TestAStatusNamedMakesNoRequestSafe: a status of Options.Statuses sends
+// again the requests that are safe to send twice, and no other.
+func TestAStatusNamedMakesNoRequestSafe(t *testing.T) {
+	t.Parallel()
+
+	options := quick(1)
+	options.Statuses = []int{http.StatusTooManyRequests}
+
+	key := func(req *http.Request) { req.Header["Idempotency-Key"] = nil }
+
+	for name, request := range map[string]struct {
+		edit     func(*http.Request)
+		attempts int
+	}{
+		"a POST":                        {nil, 1},
+		"a POST with a key of no value": {key, 2},
+		"one whose body is a stream": {func(req *http.Request) {
+			key(req)
+
+			req.Body = io.NopCloser(strings.NewReader("a stream"))
+		}, 1},
+	} {
+		base := &scripted{script: failing(1, answer{status: http.StatusTooManyRequests})}
+
+		_, _ = send(t, base, options, http.MethodPost, request.edit)
+
+		if sent := len(base.attempts()); sent != request.attempts {
+			t.Errorf("%s answered 429: %d attempts, want %d", name, sent, request.attempts)
+		}
+	}
+}
+
+// TestTheStatusesAreTheTransportsOwn: what the caller writes in its slice
+// once the transport is made changes nothing.
+func TestTheStatusesAreTheTransportsOwn(t *testing.T) {
+	t.Parallel()
+
+	options := quick(1)
+	options.Statuses = []int{http.StatusServiceUnavailable}
+
+	base := &scripted{script: []answer{{status: http.StatusServiceUnavailable}, {status: http.StatusNotFound}}}
+	transport := retry.NewTransport(base, options)
+
+	options.Statuses[0] = http.StatusNotFound
+
+	for _, want := range []int{http.StatusNotFound, http.StatusOK} {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://server.test/", http.NoBody)
 		if err != nil {
-			t.Fatalf("status %d: %v", status, err)
+			t.Fatal(err)
 		}
 
-		want, attempts := status, 1
-		if slices.Contains(again, status) {
-			want, attempts = http.StatusOK, 2
+		resp, err := transport.RoundTrip(req)
+		if err != nil {
+			t.Fatal(err)
 		}
 
-		if got != want || len(base.attempts()) != attempts {
-			t.Errorf(
-				"status %d: %d after %d attempts; want %d after %d",
-				status,
-				got,
-				len(base.attempts()),
-				want,
-				attempts,
-			)
+		_ = resp.Body.Close()
+
+		if resp.StatusCode != want {
+			t.Errorf("status %d, want %d", resp.StatusCode, want)
 		}
+	}
+
+	// A 503 sent again and answered 404, which is not; then a 200.
+	if sent := len(base.attempts()); sent != 3 {
+		t.Errorf("%d attempts, want 3", sent)
 	}
 }
 

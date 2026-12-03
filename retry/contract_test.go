@@ -9,6 +9,9 @@ package retry_test
 //     that request"), 429, 500, 502, 503 or 504, and it is idempotent:
 //     GET, HEAD, OPTIONS, TRACE, PUT, DELETE, or any method with an
 //     Idempotency-Key or X-Idempotency-Key header, whatever its value;
+//   - Options.Statuses, when it names any, are the statuses in place of
+//     those six, for the same requests and no other; the transport keeps
+//     its own copy of them;
 //   - any other request is sent once, unless no connection could be made;
 //   - a request whose body has no GetBody is sent once; a retry sends the
 //     whole body again;
@@ -47,7 +50,9 @@ package retry_test
 //     *url.Error included (net/url: "Error reports an error and the
 //     operation and URL that caused it");
 //   - the zero Options sends each request once; a nil base panics, and so
-//     does a negative Retries, Backoff or MaxBackoff.
+//     does a negative Retries, Backoff or MaxBackoff, and a status that is
+//     not three digits (net/http, checkWriteHeaderCode: "we only enforce
+//     that it's three digits").
 
 import (
 	"context"
@@ -964,6 +969,35 @@ func TestNewTransportRefusesANegativeOption(t *testing.T) {
 	} {
 		if panics(options) {
 			t.Errorf("%s: NewTransport panicked", name)
+		}
+	}
+}
+
+// TestNewTransportRefusesAStatusNoResponseHas: a status is three digits, as
+// net/http holds a server to, and one that is not is refused when the
+// transport is made, wherever it is in the list.
+func TestNewTransportRefusesAStatusNoResponseHas(t *testing.T) {
+	t.Parallel()
+
+	refusal := func(statuses ...int) (said any) {
+		defer func() { said = recover() }()
+
+		retry.NewTransport(&scripted{}, retry.Options{Retries: 1, Statuses: statuses})
+
+		return nil
+	}
+
+	for _, statuses := range [][]int{
+		{99}, {1000}, {0}, {-1}, {math.MinInt}, {math.MaxInt}, {503, 99}, {1000, 503}, {429, 0, 503},
+	} {
+		if said, worded := refusal(statuses...).(string); !worded || !strings.HasPrefix(said, "retry: ") {
+			t.Errorf("Statuses %v: NewTransport panicked with %q, want a refusal of the package's", statuses, said)
+		}
+	}
+
+	for _, statuses := range [][]int{nil, {}, {100}, {999}, {100, 999}, {200, 302, 404}} {
+		if said := refusal(statuses...); said != nil {
+			t.Errorf("Statuses %v: NewTransport panicked: %v", statuses, said)
 		}
 	}
 }
