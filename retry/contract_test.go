@@ -16,11 +16,11 @@ package retry_test
 //   - a request whose body has no GetBody is sent once; a retry sends the
 //     whole body again;
 //   - nothing is sent again once the request's context is done, for a
-//     certificate that is not trusted, for a host that does not resolve, or
-//     for what xhttp refuses: ErrOffline, ErrCleartext, ErrHandshakeRefused,
-//     ErrPinMismatch;
+//     certificate that is not trusted, or for what xhttp refuses: ErrOffline,
+//     ErrCleartext, ErrHandshakeRefused, ErrPinMismatch;
 //     nor a request with no URL or no header map (RoundTripper: "The
 //     Request's URL and Header fields must be initialized");
+//   - a lookup that failed is sent again, one that found no host included;
 //   - a request that is not sent again keeps the answer it has, as its
 //     transport gave it: the response whatever the status, or the error
 //     unchanged. That is when no retry is left, when Retry-After asks for
@@ -549,11 +549,6 @@ func TestWhatNoAttemptChangesIsNotRetried(t *testing.T) {
 		address string
 		matches func(error) bool
 	}{
-		"a host that does not resolve": {
-			&scripted{script: failing(1, answer{err: &net.DNSError{Err: "no such host", IsNotFound: true}})},
-			"https://server.test/",
-			func(err error) bool { _, found := errors.AsType[*net.DNSError](err); return found },
-		},
 		"a certificate that is not trusted": {
 			xhttp.NewTransport(xhttp.Config{}),
 			untrusted.URL,
@@ -607,12 +602,14 @@ func TestWhatNoAttemptChangesIsNotRetried(t *testing.T) {
 	}
 }
 
-// TestALookupThatMayPassIsTriedAgain: of the errors of a lookup, only the
-// one that says the host does not exist ends the attempts.
-func TestALookupThatMayPassIsTriedAgain(t *testing.T) {
+// TestALookupThatFailedIsTriedAgain: every error of a lookup may pass, the
+// one that says there is no such host included, which a machine that cannot
+// reach its resolver can be told of a host that exists.
+func TestALookupThatFailedIsTriedAgain(t *testing.T) {
 	t.Parallel()
 
 	for what, lookup := range map[string]*net.DNSError{
+		"a lookup that found no host":      {Err: "no such host", Name: "server.test", IsNotFound: true},
 		"a lookup that timed out":          {Err: "i/o timeout", Name: "server.test", IsTimeout: true},
 		"a server that could not answer":   {Err: "server misbehaving", Name: "server.test", IsTemporary: true},
 		"an error the resolver calls none": {Err: "lookup failed", Name: "server.test"},

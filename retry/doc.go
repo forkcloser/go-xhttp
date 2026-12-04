@@ -46,13 +46,15 @@
 // # What is not
 //
 // A failure no further attempt changes: the request's context is done; the
-// certificate is not trusted; the host does not resolve; xhttp refused the
-// request (xhttp.ErrOffline, xhttp.ErrCleartext), the server refused the TLS
-// handshake (xhttp.ErrHandshakeRefused), or it is not the server a transport
-// is pinned to (xhttp.ErrPinMismatch); the request has no URL or no header
-// map, which an http.RoundTripper is owed. Every other error is taken
-// for one that may pass, one of the request's own making included: net/http
-// gives those no type to tell them by.
+// certificate is not trusted; xhttp refused the request (xhttp.ErrOffline,
+// xhttp.ErrCleartext), the server refused the TLS handshake
+// (xhttp.ErrHandshakeRefused), or it is not the server a transport is pinned
+// to (xhttp.ErrPinMismatch); the request has no URL or no header map, which
+// an http.RoundTripper is owed. Every other error is taken for one that may
+// pass, one of the request's own making included: net/http gives those no
+// type to tell them by. So is a host that does not resolve: a machine that
+// cannot reach its resolver for now can be told of any host that there is
+// no such host, in the words it is told so of one that does not exist.
 //
 // # What comes back
 //
