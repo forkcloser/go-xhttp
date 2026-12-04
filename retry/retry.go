@@ -405,7 +405,9 @@ func unsent(err error) bool {
 	}
 }
 
-// permanent reports an error no further attempt changes.
+// permanent reports an error no further attempt changes. A lookup that found
+// no host is not one: a machine that cannot reach its resolver can be told
+// so of any host.
 func permanent(err error) bool {
 	for _, refusal := range []error{
 		xhttp.ErrOffline, xhttp.ErrCleartext, xhttp.ErrHandshakeRefused, xhttp.ErrPinMismatch,
@@ -415,13 +417,9 @@ func permanent(err error) bool {
 		}
 	}
 
-	if _, untrusted := errors.AsType[*tls.CertificateVerificationError](err); untrusted {
-		return true
-	}
+	_, untrusted := errors.AsType[*tls.CertificateVerificationError](err)
 
-	unresolved, ok := errors.AsType[*net.DNSError](err)
-
-	return ok && unresolved.IsNotFound
+	return untrusted
 }
 
 // retryAfter is the wait a Retry-After header asks for (RFC 9110 section
