@@ -9,6 +9,9 @@ package retry_test
 //     that request"), 429, 500, 502, 503 or 504, and it is idempotent:
 //     GET, HEAD, OPTIONS, TRACE, PUT, DELETE, or any method with an
 //     Idempotency-Key or X-Idempotency-Key header, whatever its value;
+//   - Options.Statuses, when it names any, are the statuses in place of
+//     those six, for the same requests and no other; the transport keeps
+//     its own copy of them;
 //   - any other request is sent once, unless no connection could be made;
 //   - a request whose body has no GetBody is sent once; a retry sends the
 //     whole body again;
@@ -35,6 +38,15 @@ package retry_test
 //     what it asks to a quarter more, or to MaxBackoff. It asks as a delay,
 //     which is digits and nothing else (delay-seconds = 1*DIGIT), or as a
 //     date; a value that is neither asks for nothing;
+//   - Options.Delay draws the same wait for a retry, the first being 1,
+//     after a response, whatever its status, or after none: false and no
+//     wait when Retry-After asks for more than MaxBackoff. Retries and
+//     Statuses change nothing of it and are not read; it panics on a
+//     retry below 1 and on a negative Backoff or MaxBackoff;
+//   - an attempt that failed has no answer: a response its base gave with
+//     the error is closed, and its Retry-After is not read (net/http's
+//     client: "RoundTripper returned a response & error; ignoring
+//     response");
 //   - a request that has a Trailer is sent once, and nothing of the Trailer
 //     is read once the request is with the transport under this one: it is
 //     filled as the body is read (net/http, Request.Trailer: "the map values can be
@@ -47,7 +59,9 @@ package retry_test
 //     *url.Error included (net/url: "Error reports an error and the
 //     operation and URL that caused it");
 //   - the zero Options sends each request once; a nil base panics, and so
-//     does a negative Retries, Backoff or MaxBackoff.
+//     does a negative Retries, Backoff or MaxBackoff, and a status that is
+//     not three digits (net/http, checkWriteHeaderCode: "we only enforce
+//     that it's three digits").
 
 import (
 	"context"
@@ -937,8 +951,12 @@ func TestTheZeroOptionsSendOnce(t *testing.T) {
 func TestNewTransportRefusesANegativeOption(t *testing.T) {
 	t.Parallel()
 
+	// A refusal is in the name of the function that was called.
 	panics := func(options retry.Options) (panicked bool) {
-		defer func() { panicked = recover() != nil }()
+		defer func() {
+			said, worded := recover().(string)
+			panicked = worded && strings.HasPrefix(said, "retry: NewTransport ")
+		}()
 
 		retry.NewTransport(&scripted{}, options)
 
@@ -968,6 +986,35 @@ func TestNewTransportRefusesANegativeOption(t *testing.T) {
 	}
 }
 
+// TestNewTransportRefusesAStatusNoResponseHas: a status is three digits, as
+// net/http holds a server to, and one that is not is refused when the
+// transport is made, wherever it is in the list.
+func TestNewTransportRefusesAStatusNoResponseHas(t *testing.T) {
+	t.Parallel()
+
+	refusal := func(statuses ...int) (said any) {
+		defer func() { said = recover() }()
+
+		retry.NewTransport(&scripted{}, retry.Options{Retries: 1, Statuses: statuses})
+
+		return nil
+	}
+
+	for _, statuses := range [][]int{
+		{99}, {1000}, {0}, {-1}, {math.MinInt}, {math.MaxInt}, {503, 99}, {1000, 503}, {429, 0, 503},
+	} {
+		if said, worded := refusal(statuses...).(string); !worded || !strings.HasPrefix(said, "retry: NewTransport ") {
+			t.Errorf("Statuses %v: NewTransport panicked with %q, want a refusal in its name", statuses, said)
+		}
+	}
+
+	for _, statuses := range [][]int{nil, {}, {100}, {999}, {100, 999}, {200, 302, 404}} {
+		if said := refusal(statuses...); said != nil {
+			t.Errorf("Statuses %v: NewTransport panicked: %v", statuses, said)
+		}
+	}
+}
+
 func TestNewTransportNeedsABase(t *testing.T) {
 	t.Parallel()
 
@@ -993,6 +1040,44 @@ func TestCloseIdleConnectionsReachesTheBase(t *testing.T) {
 
 	// A base without the method is no fault.
 	(&http.Client{Transport: retry.NewTransport(&counting{base: base}, retry.Options{})}).CloseIdleConnections()
+}
+
+// TestAResponseGivenWithAnErrorIsNotRead: a base that gives both breaks its
+// contract, and the error is the attempt's end: the request is sent again
+// as after any error, whatever the response asks for, and the response is
+// closed.
+func TestAResponseGivenWithAnErrorIsNotRead(t *testing.T) {
+	t.Parallel()
+
+	given := &tracked{Reader: strings.NewReader("an answer")}
+	sent := 0
+
+	both := roundTripper(func(req *http.Request) (*http.Response, error) {
+		sent++
+
+		if sent > 1 {
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: req}, nil
+		}
+
+		// An hour is past any MaxBackoff here: read, it would end the retries.
+		return &http.Response{
+			StatusCode: http.StatusServiceUnavailable,
+			Header:     http.Header{"Retry-After": {"3600"}},
+			Body:       given,
+			Request:    req,
+		}, errFlaky
+	})
+
+	status, err := send(t, both, quick(1), http.MethodGet, nil)
+	if err != nil || status != http.StatusOK || sent != 2 {
+		t.Errorf("a 503 that asks for an hour, given with an error: %d, %v after %d attempts; want 200 after 2",
+			status, err, sent)
+	}
+
+	if !given.closed.Load() || given.reads.Load() != 0 {
+		t.Errorf("the response given with the error: closed %t, read %d times; want closed and not read",
+			given.closed.Load(), given.reads.Load())
+	}
 }
 
 // TestABaseThatAnswersNothing: no response and no error breaks the base's

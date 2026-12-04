@@ -209,6 +209,23 @@ jittered backoff, obeys `Retry-After` up to `Options.MaxBackoff`, and returns
 the last attempt's response whatever its status: the status is the caller's
 to read, as with any `http.RoundTripper`.
 
+A protocol that names the statuses worth another attempt gives them in
+`Options.Statuses`, in place of those six, and marks a POST that may be sent
+twice with an `Idempotency-Key` of no value, which puts no header on the
+wire. OTLP over HTTP is one:
+
+```go
+options := retry.Options{Retries: 3, Statuses: []int{429, 502, 503, 504}}
+client.Transport = retry.NewTransport(client.Transport, options)
+
+req.Header["Idempotency-Key"] = nil
+```
+
+A caller that sends again in its own time, a queue emptied at intervals for
+one, asks `Options.Delay` for the wait a transport would make: the longer of
+the backoff before that retry and of what the response's `Retry-After` asks,
+and false when the response asks for longer than `Options.MaxBackoff`.
+
 ## Limits
 
 A client asks a server no faster than it should, and for no more at once,

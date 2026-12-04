@@ -23,6 +23,20 @@
 // reading both after it has answered, and two attempts would have the one
 // Trailer between them.
 //
+// A protocol that names the statuses worth another attempt, as OTLP over
+// HTTP does, gives them in [Options.Statuses], and they stand in place of
+// those six; one that sends with POST marks its requests as well:
+//
+//	options := retry.Options{Retries: 3, Statuses: []int{429, 502, 503, 504}}
+//	client.Transport = retry.NewTransport(client.Transport, options)
+//
+//	req.Header["Idempotency-Key"] = nil
+//
+// The key says that the request may be sent twice, and one with no value
+// puts no header on the wire: net/http reads it so too. The statuses say
+// what may help, and never what is safe: a request that may not be sent
+// twice is sent once, whatever its answer.
+//
 // The same section of RFC 9110 ends: "A client SHOULD NOT automatically retry
 // a failed automatic retry." With [Options.Retries] above one this package
 // does, on purpose, as a backoff presumes; and net/http's own transport may
@@ -71,6 +85,13 @@
 // than MaxBackoff is not asked again, and its response comes back. A wait
 // that would not end before the context's deadline is not begun: a retry
 // sent as its deadline falls is answered by the deadline.
+//
+// [Options.Delay] gives that wait to a caller that sends again in its own
+// time and not within one request: a queue emptied at intervals, which owes
+// a server that turned one round away the same wait before the next. A
+// deadline is that caller's to mind: Delay is given no context.
+//
+//	wait, ok := options.Delay(failures, resp)
 //
 // A retry is a log/slog record at the debug level, with the method, the host
 // and the cause: the status, or the attempt's error. The package writes

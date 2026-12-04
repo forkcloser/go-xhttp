@@ -39,8 +39,8 @@ func owed(value string, now time.Time, limit time.Duration) (time.Duration, bool
 // FuzzRetryAfter: whatever a server writes in Retry-After, the request is
 // sent again exactly when the header asks for no more than MaxBackoff, and
 // after a wait drawn from what it asks to a quarter more, MaxBackoff at
-// most, or the backoff's own wait when that is longer. The clock is
-// testing/synctest's, so the wait is exact.
+// most, or the backoff's own wait when that is longer; and Delay says the
+// same of it. The clock is testing/synctest's, so the wait is exact.
 func FuzzRetryAfter(f *testing.F) {
 	for _, seed := range []string{
 		"", "0", "1", "3600", "3601", "-1", "1.5", "1s", "later", "9223372037", "18446744073709551615",
@@ -61,18 +61,26 @@ func FuzzRetryAfter(f *testing.F) {
 		synctest.Test(t, func(t *testing.T) {
 			asked, obeyed := owed(value, time.Now(), longest)
 
+			// The longer of the two draws: what was asked to a quarter
+			// more, and three quarters to five quarters of the backoff.
+			least := max(asked, first*3/4)
+			most := max(min(asked+asked/4, longest), first*5/4)
+
+			options := retry.Options{Retries: 1, Backoff: first, MaxBackoff: longest}
+
+			// What Delay says is what the transport does.
+			delay, delayed := options.Delay(1, &http.Response{Header: http.Header{"Retry-After": {value}}})
+			if delayed != obeyed || obeyed && (delay < least || delay > most) || !obeyed && delay != 0 {
+				t.Fatalf("Retry-After %q asks for %v, obeyed %t: Delay = %v, %t; want from %v to %v",
+					value, asked, obeyed, delay, delayed, least, most)
+			}
+
 			base := &scripted{script: failing(1, answer{
 				status: http.StatusServiceUnavailable,
 				header: http.Header{"Retry-After": {value}},
 			})}
 
-			status, err := send(
-				t,
-				base,
-				retry.Options{Retries: 1, Backoff: first, MaxBackoff: longest},
-				http.MethodGet,
-				nil,
-			)
+			status, err := send(t, base, options, http.MethodGet, nil)
 			if err != nil {
 				t.Fatalf("Retry-After %q: %v", value, err)
 			}
@@ -92,11 +100,6 @@ func FuzzRetryAfter(f *testing.F) {
 				t.Fatalf("Retry-After %q asks for %v: %d after %d attempts, want 200 after 2",
 					value, asked, status, len(sent))
 			}
-
-			// The longer of the two draws: what was asked to a quarter
-			// more, and three quarters to five quarters of the backoff.
-			least := max(asked, first*3/4)
-			most := max(min(asked+asked/4, longest), first*5/4)
 
 			if waited := sent[1].at.Sub(sent[0].at); waited < least || waited > most {
 				t.Fatalf("Retry-After %q asks for %v: waited %v, want from %v to %v", value, asked, waited, least, most)
