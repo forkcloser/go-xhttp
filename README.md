@@ -23,7 +23,7 @@ client.Transport = retry.NewTransport(client.Transport, retry.Options{Retries: 3
 | Scheme | https only, `ErrCleartext` otherwise | `Config.Cleartext` |
 | Proxy | the environment's; credentials for it over https only, or to a loopback address (`127.0.0.1`, `[::1]`; not the name `localhost`), `ErrCleartext` otherwise | `Config.Proxy`, `Config.Cleartext` |
 | Trust | the system's roots | `Config.Roots`; or `Config.Pin`, one server by its certificate's fingerprint or by its public key, and no other host, `ErrPinMismatch` otherwise; or `Config.Authority`, the servers of an authority of your own by the URI in their certificates, `ErrAuthorityMismatch` otherwise |
-| TLS | `HybridOnly`: TLS 1.3, post-quantum hybrid key exchanges only | `Config.TLS`: `Classical`, `Legacy`, for the whole transport |
+| TLS | `HybridP384`: TLS 1.3, and one key exchange, the curve P-384 with ML-KEM-1024 | `Config.TLS`, for the whole transport: `AnyHybrid`, the hybrids of ML-KEM-768 as well; `Classical`, P-384 or P-521 alone as well; `Legacy`, TLS as Go defaults it |
 | Silent server | a request the server stops taking for a minute, a response that has not begun a minute after the request was sent, or a read of its body that waits a minute for a byte, fails with `ErrStalled` | `Config.StallTimeout`, negative to wait for ever |
 | Redirects | none from https to anything else, under any client; at most 10 under `NewClient` | a client of your own, for another limit |
 | Credential | sent over https to the hosts it names, and to no other, nor after a redirect from a host it does not name | the hosts given to `NewCredential` |

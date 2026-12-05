@@ -171,7 +171,8 @@ func Leaf(certificate *tls.Certificate) (*x509.Certificate, error) {
 
 // The levels, in the order of xhttp.TLSLevel.
 const (
-	hybridOnly = iota
+	hybridP384 = iota
+	anyHybrid
 	classical
 	legacy
 )
@@ -179,16 +180,28 @@ const (
 // Level makes config accept what the level of that number does, and
 // reports whether there is such a level.
 func Level(config *tls.Config, level int) bool {
+	// Each level has those of the one before: crypto/tls reads the list as a
+	// set, and prefers among its members in an order of its own.
+	exchanges := []tls.CurveID{
+		tls.SecP384r1MLKEM1024,
+		tls.X25519MLKEM768, tls.SecP256r1MLKEM768,
+		tls.CurveP384, tls.CurveP521,
+	}
+
 	switch level {
-	case hybridOnly:
-		config.MinVersion = tls.VersionTLS13
-		config.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768, tls.SecP256r1MLKEM768, tls.SecP384r1MLKEM1024}
+	case hybridP384:
+		exchanges = exchanges[:1]
+	case anyHybrid:
+		exchanges = exchanges[:3]
 	case classical:
-		config.MinVersion = tls.VersionTLS13
 	case legacy:
+		// Go's own, TLS 1.2 and the exchanges of 256 bits included.
+		return true
 	default:
 		return false
 	}
+
+	config.MinVersion, config.CurvePreferences = tls.VersionTLS13, exchanges
 
 	return true
 }

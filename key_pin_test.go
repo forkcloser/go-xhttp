@@ -433,7 +433,7 @@ func TestACertificateOfThePinnedKeyWithoutTheKeyCompletesNoHandshake(t *testing.
 		version uint16
 		level   xhttp.TLSLevel
 	}{
-		"TLS 1.3": {tls.VersionTLS13, xhttp.HybridOnly},
+		"TLS 1.3": {tls.VersionTLS13, xhttp.HybridP384},
 		"TLS 1.2": {tls.VersionTLS12, xhttp.Legacy},
 	} {
 		var heard atomic.Int32

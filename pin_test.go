@@ -351,7 +351,7 @@ func TestThePinnedCertificateWithoutItsKeyCompletesNoHandshake(t *testing.T) {
 		version uint16
 		levels  []xhttp.TLSLevel
 	}{
-		"TLS 1.3": {tls.VersionTLS13, []xhttp.TLSLevel{xhttp.HybridOnly, xhttp.Classical, xhttp.Legacy}},
+		"TLS 1.3": {tls.VersionTLS13, []xhttp.TLSLevel{xhttp.HybridP384, xhttp.AnyHybrid, xhttp.Classical, xhttp.Legacy}},
 		"TLS 1.2": {tls.VersionTLS12, []xhttp.TLSLevel{xhttp.Legacy}},
 	} {
 		holder, _ := serving(certificate, reached.version)

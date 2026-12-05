@@ -13,10 +13,11 @@
 //
 //   - sends https only. A request with another scheme fails with
 //     [ErrCleartext], unless [Config.Cleartext];
-//   - speaks TLS 1.3 and agrees its keys with a post-quantum hybrid exchange,
-//     or not at all ([HybridOnly]). [Classical] and [Legacy] give that up for
-//     every connection of the transport that names them, and for no other: a
-//     program that needs two levels makes two transports;
+//   - speaks TLS 1.3 and agrees its keys with the curve P-384 and ML-KEM-1024
+//     together, or not at all ([HybridP384]). [AnyHybrid], [Classical] and
+//     [Legacy] each give something of that up for every connection of the
+//     transport that names them, and for no other: a program that needs two
+//     levels makes two transports;
 //   - fails with [ErrStalled] an exchange the server leaves waiting for a
 //     minute: a request it has stopped taking, one whose response has not
 //     begun, and the read of a response body that gets no byte

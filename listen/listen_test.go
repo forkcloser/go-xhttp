@@ -33,8 +33,10 @@ package listen_test
 //     the listener's own certificate's included;
 //   - a client that presents a certificate and does not hold its key is
 //     not served, whatever was said of the certificate;
-//   - the level is a transport's: HybridOnly takes no classical key
-//     exchange and no TLS 1.2, Classical no TLS 1.2, Legacy both;
+//   - the level is a transport's: HybridP384 takes the key exchange of
+//     P-384 with ML-KEM-1024 and no other, AnyHybrid the other hybrids as
+//     well, Classical P-384 and P-521 alone as well, and Legacy what Go
+//     does, an exchange of 256 bits alone and TLS 1.2 included;
 //   - no session is resumed, and no ticket given for one: every connection
 //     presents its certificates;
 //   - the two sides of this module meet: a transport with an Authority and
@@ -1424,44 +1426,53 @@ func TestACertificateWithoutItsKeyIsNotServed(t *testing.T) {
 	}
 }
 
-// TestTheLevelIsATransports: HybridOnly takes no classical key exchange and
-// no TLS 1.2, Classical no TLS 1.2, and Legacy takes both.
+// TestTheLevelIsATransports: each level takes the key exchanges it does for
+// a transport, and those of the levels before it; TLS 1.2 is Legacy's alone.
 func TestTheLevelIsATransports(t *testing.T) {
 	t.Parallel()
 
 	known := alone(t, tomorrow())
 
-	clients := map[string]func(*tls.Config){
-		"a hybrid key exchange": func(config *tls.Config) {
-			config.MinVersion, config.CurvePreferences = tls.VersionTLS13, []tls.CurveID{tls.X25519MLKEM768}
-		},
-		"a classical key exchange": func(config *tls.Config) {
-			config.MinVersion, config.CurvePreferences = tls.VersionTLS13, []tls.CurveID{tls.X25519}
-		},
-		"TLS 1.2": func(config *tls.Config) { config.MaxVersion = tls.VersionTLS12 },
+	only := func(exchange tls.CurveID) func(*tls.Config) {
+		return func(config *tls.Config) {
+			config.MinVersion, config.CurvePreferences = tls.VersionTLS13, []tls.CurveID{exchange}
+		}
 	}
 
-	for name, level := range map[string]struct {
-		level xhttp.TLSLevel
-		takes map[string]bool
+	// What a client offers, and the first level that takes it.
+	clients := map[string]struct {
+		configure func(*tls.Config)
+		from      xhttp.TLSLevel
 	}{
-		"HybridOnly": {xhttp.HybridOnly, map[string]bool{"a hybrid key exchange": true}},
-		"Classical":  {xhttp.Classical, map[string]bool{"a hybrid key exchange": true, "a classical key exchange": true}},
-		"Legacy": {xhttp.Legacy, map[string]bool{
-			"a hybrid key exchange": true, "a classical key exchange": true, "TLS 1.2": true,
-		}},
+		"P-384 with ML-KEM-1024": {only(tls.SecP384r1MLKEM1024), xhttp.HybridP384},
+		"X25519 with ML-KEM-768": {only(tls.X25519MLKEM768), xhttp.AnyHybrid},
+		"P-256 with ML-KEM-768":  {only(tls.SecP256r1MLKEM768), xhttp.AnyHybrid},
+		"P-384 alone":            {only(tls.CurveP384), xhttp.Classical},
+		"P-521 alone":            {only(tls.CurveP521), xhttp.Classical},
+		"X25519 alone":           {only(tls.X25519), xhttp.Legacy},
+		"P-256 alone":            {only(tls.CurveP256), xhttp.Legacy},
+		// Go has it, and takes it from nobody unless told to by name.
+		"ML-KEM-1024 alone": {only(tls.MLKEM1024), xhttp.Legacy + 1},
+		"TLS 1.2":           {func(config *tls.Config) { config.MaxVersion = tls.VersionTLS12 }, xhttp.Legacy},
+	}
+
+	for name, level := range map[string]xhttp.TLSLevel{
+		"HybridP384": xhttp.HybridP384,
+		"AnyHybrid":  xhttp.AnyHybrid,
+		"Classical":  xhttp.Classical,
+		"Legacy":     xhttp.Legacy,
 	} {
 		started := serve(t, listen.Config{
-			TLS:      level.level,
+			TLS:      level,
 			Identity: always(alone(t, tomorrow())),
 			Keys:     holding(known.Leaf.PublicKey),
 		}, nil, nil)
 
-		for offered, configure := range clients {
-			got, err := ask(t, plain(t, known, configure), started.url)
+		for offered, client := range clients {
+			got, err := ask(t, plain(t, known, client.configure), started.url)
 
 			switch {
-			case level.takes[offered]:
+			case level >= client.from:
 				served(t, name+", "+offered, got, err, known)
 			case err == nil:
 				t.Errorf("%s served a client that offers %s", name, offered)
