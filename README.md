@@ -205,7 +205,8 @@ while it runs. No chain and no date is consulted, on either side.
 after a failure or a 408, 429, 500, 502, 503 or 504, when the request is
 idempotent (GET, HEAD, OPTIONS, TRACE, PUT, DELETE, or one with an
 `Idempotency-Key`) and its body can be read again. It waits with a doubling,
-jittered backoff, obeys `Retry-After` up to `Options.MaxBackoff`, and returns
+jittered backoff up to `Options.MaxBackoff`, obeys `Retry-After` up to
+`Options.MaxRetryAfter`, which is `MaxBackoff` unless it is named, and returns
 the last attempt's response whatever its status: the status is the caller's
 to read, as with any `http.RoundTripper`.
 
@@ -224,7 +225,7 @@ req.Header["Idempotency-Key"] = nil
 A caller that sends again in its own time, a queue emptied at intervals for
 one, asks `Options.Delay` for the wait a transport would make: the longer of
 the backoff before that retry and of what the response's `Retry-After` asks,
-and false when the response asks for longer than `Options.MaxBackoff`.
+and false when the response asks for longer than `Options.MaxRetryAfter`.
 
 ## Limits
 

@@ -77,14 +77,22 @@
 // [Options.MaxBackoff]. Each is drawn at random between three quarters of
 // that and five quarters, or MaxBackoff when that is less, so that the
 // clients a server turned away together do not come back together. No wait
-// is longer than MaxBackoff.
+// of the backoff's is longer than MaxBackoff.
 //
 // A Retry-After header, in seconds or as a date, is obeyed when it asks for
 // longer: the wait is what it asks and up to a quarter more, at random and
-// for the same reason, and MaxBackoff at most. A server that asks for more
-// than MaxBackoff is not asked again, and its response comes back. A wait
-// that would not end before the context's deadline is not begun: a retry
-// sent as its deadline falls is answered by the deadline.
+// for the same reason, and [Options.MaxRetryAfter] at most. A server that
+// asks for more than MaxRetryAfter is not asked again, and its response
+// comes back. A wait that would not end before the context's deadline is not
+// begun: a retry sent as its deadline falls is answered by the deadline.
+//
+// MaxRetryAfter is MaxBackoff unless it is named. The two are not one bound:
+// the backoff is the client's guess, and Retry-After is the server's word.
+// A client that tries often within a deadline, or that keeps what it could
+// not send, names a short MaxBackoff and a MaxRetryAfter as long as it can
+// wait:
+//
+//	retry.Options{Retries: 8, MaxBackoff: 8 * time.Second, MaxRetryAfter: time.Minute}
 //
 // [Options.Delay] gives that wait to a caller that sends again in its own
 // time and not within one request: a queue emptied at intervals, which owes
