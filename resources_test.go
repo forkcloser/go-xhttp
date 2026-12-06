@@ -13,7 +13,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -203,16 +202,10 @@ func TestEveryWayOutLetsGoOfTheRequest(t *testing.T) {
 	untrusted := httptest.NewTLSServer(http.HandlerFunc(ok))
 	t.Cleanup(untrusted.Close)
 
-	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	nowhere := "http://" + listener.Addr().String()
-
-	if err = listener.Close(); err != nil {
-		t.Fatal(err)
-	}
+	// Port 0 is no port a server has, and a connection to it fails at once
+	// on every system. The port of a listener that was closed is free: it
+	// may be another test's server by the time it is asked.
+	const nowhere = "http://127.0.0.1:0"
 
 	toAnother := xhttp.NewTransport(xhttp.Config{
 		Pin: pinned(t, strings.TrimPrefix(untrusted.URL, "https://"), strings.Repeat("ab", sha256.Size)),
@@ -253,7 +246,7 @@ func TestEveryWayOutLetsGoOfTheRequest(t *testing.T) {
 		{"HTTP/2, a body that stalls, read to the error and left open", second, two.URL + "/stops", readToTheError},
 		{"HTTP/2, a body that stalls, closed unread", second, two.URL + "/stops", closeUnread},
 		{"HTTP/2, a body closed twice and read after", second, two.URL + "/stops", closeTwiceAndRead},
-		{"a connection refused", one, nowhere, nil},
+		{"a connection that cannot be made", one, nowhere, nil},
 		{"a handshake refused", xhttp.NewTransport(xhttp.Config{Roots: oldRoots}), old.URL, nil},
 		{"a certificate that is not trusted", xhttp.NewTransport(xhttp.Config{}), untrusted.URL, nil},
 		{"offline", xhttp.NewTransport(xhttp.Config{Offline: true}), "https://server.test/", nil},

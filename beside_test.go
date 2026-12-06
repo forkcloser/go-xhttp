@@ -128,16 +128,10 @@ func TestAnErrorThatIsNotThePackagesIsNetHTTPs(t *testing.T) {
 	untrusted := httptest.NewTLSServer(http.HandlerFunc(ok))
 	t.Cleanup(untrusted.Close)
 
-	refusing, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	nowhere := "http://" + refusing.Addr().String()
-
-	if err = refusing.Close(); err != nil {
-		t.Fatal(err)
-	}
+	// Port 0 is no port a server has, and a connection to it fails at once
+	// on every system. The port of a listener that was closed is free: it
+	// may be another test's server by the time it is asked.
+	const nowhere = "http://127.0.0.1:0"
 
 	answering := func(answer string) string {
 		return "http://" + answeringEachConnection(t, func(conn net.Conn) {
@@ -166,7 +160,7 @@ func TestAnErrorThatIsNotThePackagesIsNetHTTPs(t *testing.T) {
 		address string
 		edit    func(*http.Request)
 	}{
-		"a connection refused":               {t.Context(), nowhere, nil},
+		"a connection that cannot be made":   {t.Context(), nowhere, nil},
 		"a certificate that is not trusted":  {t.Context(), untrusted.URL, nil},
 		"a server that hangs up":             {t.Context(), answering(""), nil},
 		"an answer that is not HTTP":         {t.Context(), answering("nonsense\r\n\r\n"), nil},
