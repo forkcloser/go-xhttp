@@ -57,7 +57,7 @@ func proxying(t *testing.T, secured bool) *standIn {
 	}))
 
 	if secured {
-		proxy.server.StartTLS()
+		startTLS(t, proxy.server)
 
 		proxy.roots = x509.NewCertPool()
 		proxy.roots.AddCert(proxy.server.Certificate())

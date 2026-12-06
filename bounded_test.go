@@ -29,7 +29,7 @@ import (
 func TestTLSLevels(t *testing.T) {
 	t.Parallel()
 
-	everyLevel := []xhttp.TLSLevel{xhttp.HybridOnly, xhttp.Classical, xhttp.Legacy}
+	everyLevel := []xhttp.TLSLevel{xhttp.HybridP384, xhttp.AnyHybrid, xhttp.Classical, xhttp.Legacy}
 
 	only := func(curve tls.CurveID) func(*tls.Config) {
 		return func(config *tls.Config) { config.CurvePreferences = []tls.CurveID{curve} }
@@ -40,12 +40,16 @@ func TestTLSLevels(t *testing.T) {
 		reached   []xhttp.TLSLevel
 	}{
 		"Go's own offer":           {nil, everyLevel},
-		"X25519MLKEM768 alone":     {only(tls.X25519MLKEM768), everyLevel},
-		"SecP256r1MLKEM768 alone":  {only(tls.SecP256r1MLKEM768), everyLevel},
 		"SecP384r1MLKEM1024 alone": {only(tls.SecP384r1MLKEM1024), everyLevel},
-		"TLS 1.3, X25519 alone":    {only(tls.X25519), everyLevel[1:]},
-		"TLS 1.3, P-256 alone":     {only(tls.CurveP256), everyLevel[1:]},
-		"TLS 1.2 at most":          {func(config *tls.Config) { config.MaxVersion = tls.VersionTLS12 }, everyLevel[2:]},
+		"X25519MLKEM768 alone":     {only(tls.X25519MLKEM768), everyLevel[1:]},
+		"SecP256r1MLKEM768 alone":  {only(tls.SecP256r1MLKEM768), everyLevel[1:]},
+		"TLS 1.3, P-384 alone":     {only(tls.CurveP384), everyLevel[2:]},
+		"TLS 1.3, P-521 alone":     {only(tls.CurveP521), everyLevel[2:]},
+		"TLS 1.3, X25519 alone":    {only(tls.X25519), everyLevel[3:]},
+		"TLS 1.3, P-256 alone":     {only(tls.CurveP256), everyLevel[3:]},
+		// Go has it, and offers it to nobody that does not ask for it by name.
+		"TLS 1.3, ML-KEM-1024 alone": {only(tls.MLKEM1024), nil},
+		"TLS 1.2 at most":            {func(config *tls.Config) { config.MaxVersion = tls.VersionTLS12 }, everyLevel[3:]},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

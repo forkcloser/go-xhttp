@@ -60,12 +60,14 @@ func (p Peer) usage() x509.ExtKeyUsage {
 // Verify holds the certificates a peer presented, its own first, to the
 // authority: a chain to the roots of the moment through the others, the
 // dates, the usage of such a peer, exactly one URI that reads back as it is
-// written, and then the program's word on that URI. What it returns wraps
-// mismatch, with x509's error or the program's in its chain.
+// written, the program's word on that URI, and last the keys of one such
+// chain at least, to the key level of that number. What it returns wraps
+// mismatch, with x509's error or the program's in its chain; or weak, for
+// a peer that is of the authority and whose keys the level does not take.
 //
 // It is for a tls.Config.VerifyConnection where crypto/tls itself verifies
 // nothing of the peer's certificate.
-func (a Authority) Verify(presented []*x509.Certificate, peer Peer, mismatch error) error {
+func (a Authority) Verify(presented []*x509.Certificate, peer Peer, mismatch error, keys int, weak error) error {
 	if len(presented) == 0 {
 		return fmt.Errorf("%w: the %s presented no certificate", mismatch, peer)
 	}
@@ -82,7 +84,7 @@ func (a Authority) Verify(presented []*x509.Certificate, peer Peer, mismatch err
 		between.AddCert(certificate)
 	}
 
-	_, err := leaf.Verify(x509.VerifyOptions{
+	chains, err := leaf.Verify(x509.VerifyOptions{
 		Roots:         roots,
 		Intermediates: between,
 		KeyUsages:     []x509.ExtKeyUsage{peer.usage()},
@@ -114,7 +116,8 @@ func (a Authority) Verify(presented []*x509.Certificate, peer Peer, mismatch err
 		return fmt.Errorf("%w: %s: %w", mismatch, leaf.URIs[0], err)
 	}
 
-	return nil
+	// Last: a refusal for its keys is of a peer that is of the authority.
+	return Held(keys, chains, weak)
 }
 
 // uniformResourceIdentifier is the tag of a URI among the names of a
@@ -171,7 +174,8 @@ func Leaf(certificate *tls.Certificate) (*x509.Certificate, error) {
 
 // The levels, in the order of xhttp.TLSLevel.
 const (
-	hybridOnly = iota
+	hybridP384 = iota
+	anyHybrid
 	classical
 	legacy
 )
@@ -179,16 +183,28 @@ const (
 // Level makes config accept what the level of that number does, and
 // reports whether there is such a level.
 func Level(config *tls.Config, level int) bool {
+	// Each level has those of the one before: crypto/tls reads the list as a
+	// set, and prefers among its members in an order of its own.
+	exchanges := []tls.CurveID{
+		tls.SecP384r1MLKEM1024,
+		tls.X25519MLKEM768, tls.SecP256r1MLKEM768,
+		tls.CurveP384, tls.CurveP521,
+	}
+
 	switch level {
-	case hybridOnly:
-		config.MinVersion = tls.VersionTLS13
-		config.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768, tls.SecP256r1MLKEM768, tls.SecP384r1MLKEM1024}
+	case hybridP384:
+		exchanges = exchanges[:1]
+	case anyHybrid:
+		exchanges = exchanges[:3]
 	case classical:
-		config.MinVersion = tls.VersionTLS13
 	case legacy:
+		// Go's own, TLS 1.2 and the exchanges of 256 bits included.
+		return true
 	default:
 		return false
 	}
+
+	config.MinVersion, config.CurvePreferences = tls.VersionTLS13, exchanges
 
 	return true
 }

@@ -189,7 +189,7 @@ func TestEveryWayOutLetsGoOfTheRequest(t *testing.T) {
 
 	two := httptest.NewUnstartedServer(handler)
 	two.EnableHTTP2 = true
-	two.StartTLS()
+	startTLS(t, two)
 	t.Cleanup(two.Close)
 
 	// After the servers: their Close waits for the handlers this releases.

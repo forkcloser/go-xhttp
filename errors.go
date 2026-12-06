@@ -52,6 +52,19 @@ var (
 	// its key matches the pin, and fails the handshake as
 	// [ErrHandshakeRefused].
 	ErrPinMismatch = errors.New("not the pinned server")
+	// ErrWeakKey is the error of a TLS handshake with a server known by a
+	// key the transport's [KeyLevel] does not take ([Config.Certificates]):
+	// the key of its certificate, or one of every chain of certificates
+	// that vouches for it; or, at [StrongestKeys], a certificate signed
+	// otherwise than that level has it. The error says which certificate,
+	// and what it has. It is of a server the transport would trust but for
+	// that, and the last thing a server is held to: one the roots do not
+	// vouch for, that is not the pinned one, or that is not of the
+	// authority, by its chain, its URI or the program's word on it, fails
+	// as such whatever its keys. The handshake is not completed, and
+	// nothing of the request is sent. Asking again changes nothing until
+	// the server's certificates do.
+	ErrWeakKey = errors.New("a key the transport's level does not take")
 	// ErrAuthorityMismatch is the error of a transport that has an
 	// [Authority] when the server it meets is not one of that authority's:
 	// its certificate does not chain to the roots the authority has at that

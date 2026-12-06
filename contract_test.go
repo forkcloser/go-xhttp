@@ -4,9 +4,10 @@ package xhttp_test
 // owes its caller (https://pkg.go.dev/net/http#RoundTripper):
 //   - the zero Config is the strictest posture, and each weaker one is asked
 //     for by name: a request that is not https fails with ErrCleartext unless
-//     Cleartext; a server with no post-quantum hybrid key exchange, or no TLS
-//     1.3, fails the handshake with ErrHandshakeRefused unless the transport
-//     names Classical or Legacy, whether it says so with an alert (RFC 8446,
+//     Cleartext; a server without the key exchange of P-384 with ML-KEM-1024,
+//     or with no TLS 1.3, fails the handshake with ErrHandshakeRefused unless
+//     the transport names the level that takes what it has, AnyHybrid,
+//     Classical or Legacy, whether it says so with an alert (RFC 8446,
 //     4.1.1: "the server MUST abort the handshake with a handshake_failure
 //     or an insufficient_security alert") or answers in TLS 1.2 and leaves
 //     this side to end the handshake (appendix D.1: "If the server does not
@@ -110,7 +111,7 @@ func secure(t *testing.T, handler http.HandlerFunc, configure func(*tls.Config))
 		configure(server.TLS)
 	}
 
-	server.StartTLS()
+	startTLS(t, server)
 	t.Cleanup(server.Close)
 
 	roots := x509.NewCertPool()
@@ -416,8 +417,11 @@ func TestWhatARefusedHandshakeIs(t *testing.T) {
 		config  xhttp.Config
 		refused bool
 	}{
-		"a server that answers in TLS 1.2, at HybridOnly": {
+		"a server that answers in TLS 1.2, at HybridP384": {
 			t.Context(), answeringInTLS12(t), xhttp.Config{}, true,
+		},
+		"a server that answers in TLS 1.2, at AnyHybrid": {
+			t.Context(), answeringInTLS12(t), xhttp.Config{TLS: xhttp.AnyHybrid}, true,
 		},
 		"a server that answers in TLS 1.2, at Classical": {
 			t.Context(), answeringInTLS12(t), xhttp.Config{TLS: xhttp.Classical}, true,
@@ -549,7 +553,7 @@ func versions(t *testing.T, run func(t *testing.T, major int, serve func(http.Ha
 					config.Cleartext = true
 				} else {
 					server.EnableHTTP2 = true
-					server.StartTLS()
+					startTLS(t, server)
 
 					config.Roots = x509.NewCertPool()
 					config.Roots.AddCert(server.Certificate())
@@ -1353,6 +1357,9 @@ func TestCredentialGoesToItsHostsOnly(t *testing.T) {
 	}, nil)
 
 	back.Store(&first.URL)
+
+	// One pool for the two servers, each with a certificate of its own.
+	roots.AddCert(first.Certificate())
 
 	plain := httptest.NewServer(record(&elsewhere))
 	t.Cleanup(plain.Close)

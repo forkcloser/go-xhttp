@@ -30,6 +30,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -54,7 +55,7 @@ import (
 func keys(t *testing.T) map[string]crypto.Signer {
 	t.Helper()
 
-	curve, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	curve, err := ecdsa.GenerateKey(elliptic.P521(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -69,14 +70,21 @@ func keys(t *testing.T) map[string]crypto.Signer {
 		t.Fatal(err)
 	}
 
-	return map[string]crypto.Signer{"an ECDSA key": curve, "an Ed25519 key": edwards, "an RSA key": factored}
+	lattice, err := mldsa.GenerateKey(mldsa.MLDSA87())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return map[string]crypto.Signer{
+		"an ECDSA key": curve, "an ML-DSA key": lattice, "an Ed25519 key": edwards, "an RSA key": factored,
+	}
 }
 
 // one makes a key, of the kind that is quickest to make.
 func one(t *testing.T) crypto.Signer {
 	t.Helper()
 
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	key, err := ecdsa.GenerateKey(elliptic.P521(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -296,11 +304,19 @@ func TestAPinIsAValue(t *testing.T) {
 // one key are two certificates, and one server to a transport that has a
 // pin of that key: over both protocols, for each kind of key, self-signed,
 // with no name and out of their dates. A pin of the first certificate's
-// fingerprint is not a pin of the second.
+// fingerprint is not a pin of the second. A key is held to the transport's
+// level as well: the zero Config takes the ECDSA one, on P-521, and the
+// ML-DSA-87 one, and the two others are ErrWeakKey without AnyKeys.
 func TestAServerIsPinnedByItsKeyWhateverItsCertificate(t *testing.T) {
 	t.Parallel()
 
+	loose := func(pin xhttp.Pin) *http.Client {
+		return xhttp.NewClient(xhttp.Config{Pin: pin, Certificates: xhttp.AnyKeys})
+	}
+
 	for kind, key := range keys(t) {
+		strongest := kind == "an ECDSA key" || kind == "an ML-DSA key"
+
 		first, second := around(t, key, nil), around(t, key, nil)
 
 		if fingerprinted(first) == fingerprinted(second) {
@@ -319,13 +335,22 @@ func TestAServerIsPinnedByItsKeyWhateverItsCertificate(t *testing.T) {
 					t.Fatalf("%s, HTTP/%d, with no pin: %v, want a certificate that is not trusted", kind, major, err)
 				}
 
-				status, err := through(t, keyed(t, server, key.Public()), "https://"+server)
+				status, err := get(t.Context(), t, loose(keyed(t, server, key.Public())), "https://"+server)
 				if err != nil || status != http.StatusOK {
 					t.Errorf("%s, HTTP/%d, certificate %d around the pinned key: %d, %v; want 200",
 						kind, major, at+1, status, err)
 				}
 
-				_, err = through(t, pinned(t, server, fingerprinted(first)), "https://"+server)
+				status, err = through(t, keyed(t, server, key.Public()), "https://"+server)
+
+				switch {
+				case strongest && (err != nil || status != http.StatusOK):
+					t.Errorf("%s, HTTP/%d, at the zero level: %d, %v; want 200", kind, major, status, err)
+				case !strongest && (!errors.Is(err, xhttp.ErrWeakKey) || errors.Is(err, xhttp.ErrHandshakeRefused)):
+					t.Errorf("%s, HTTP/%d, at the zero level: %d, %v; want ErrWeakKey alone", kind, major, status, err)
+				}
+
+				_, err = get(t.Context(), t, loose(pinned(t, server, fingerprinted(first))), "https://"+server)
 				if refused := errors.Is(err, xhttp.ErrPinMismatch); refused != (at == 1) {
 					t.Errorf("%s, HTTP/%d, certificate %d under the fingerprint of the first: %v",
 						kind, major, at+1, err)
@@ -433,7 +458,7 @@ func TestACertificateOfThePinnedKeyWithoutTheKeyCompletesNoHandshake(t *testing.
 		version uint16
 		level   xhttp.TLSLevel
 	}{
-		"TLS 1.3": {tls.VersionTLS13, xhttp.HybridOnly},
+		"TLS 1.3": {tls.VersionTLS13, xhttp.HybridP384},
 		"TLS 1.2": {tls.VersionTLS12, xhttp.Legacy},
 	} {
 		var heard atomic.Int32

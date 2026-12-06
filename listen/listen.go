@@ -14,8 +14,8 @@
 //
 // It is the other side of a transport of the module this package is in,
 // made with an Identity and an Authority, or an Identity and a Pin from
-// NewKeyPin, and takes the same [xhttp.TLSLevel] and the same
-// [xhttp.Authority].
+// NewKeyPin, and takes the same [xhttp.TLSLevel], the same [xhttp.KeyLevel]
+// and the same [xhttp.Authority].
 //
 // # What a server gets
 //
@@ -46,6 +46,7 @@ package listen
 import (
 	"crypto"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"net"
@@ -58,6 +59,7 @@ var (
 	errIdentity          = errors.New("listen: no certificate to present")
 	errNotOfTheAuthority = errors.New("listen: not a client of the authority")
 	errKeyRefused        = errors.New("listen: not a client the program knows by its key")
+	errWeakKey           = errors.New("listen: a key the listener's level does not take")
 )
 
 // Config is what a listener holds its connections to. Identity is needed,
@@ -66,6 +68,14 @@ type Config struct {
 	// TLS is the level of every connection the listener takes, with the
 	// meaning it has for a transport. The zero value is the strictest.
 	TLS xhttp.TLSLevel
+	// Certificates is the level of the keys a client is known by, with the
+	// meaning it has for a transport: under an Authority the keys of a
+	// chain that vouches for the client, the root's among them, and under
+	// Keys the client's own key. It is held last, to a client the listener
+	// would serve but for that: the authority's function, and Keys, have
+	// been asked by then. A client whose keys it does not take completes no
+	// handshake. The zero value is the strictest.
+	Certificates xhttp.KeyLevel
 	// Identity is the certificate the listener presents of itself. It is
 	// called at every TLS handshake, so a certificate that is renewed while
 	// the program runs is the one presented from then on, with no new
@@ -96,12 +106,13 @@ type Config struct {
 	Authority xhttp.Authority
 	// Keys, when it is set, is the clients the listener serves by their
 	// public keys: it is called at every handshake with the key of the
-	// certificate the client presented, an *rsa.PublicKey, an
-	// *ecdsa.PublicKey or an ed25519.PublicKey, and returns nil for a
-	// client the program knows. Who signed that certificate, what it says
-	// and its dates are not consulted, the listener's own certificate's no
-	// more than the client's, and no connection is closed for them: a
-	// client known by its key is known by nothing else.
+	// certificate the client presented, an *ecdsa.PublicKey, a
+	// *mldsa.PublicKey, an *rsa.PublicKey or an ed25519.PublicKey, and
+	// returns nil for a client the program knows. Who signed that
+	// certificate, what it says and its dates are not consulted, the
+	// listener's own certificate's no more than the client's, and no
+	// connection is closed for them: a client known by its key is known by
+	// nothing else.
 	//
 	// The key is the certificate's own, not to be written to. The function
 	// is asked before the client has shown that it holds the key, which
@@ -118,6 +129,7 @@ type listener struct {
 	identity  func() (*tls.Certificate, error)
 	authority trust.Authority
 	keys      func(key crypto.PublicKey) error
+	level     xhttp.KeyLevel
 }
 
 // New returns a listener that takes its connections from inner and holds
@@ -130,7 +142,8 @@ type listener struct {
 // reaches it.
 //
 // It panics on what a Config cannot say: no listener, no Identity, neither
-// an Authority nor Keys or both, and a TLSLevel there is none of.
+// an Authority nor Keys or both, and a TLSLevel or a KeyLevel there is none
+// of.
 func New(inner net.Listener, config Config) net.Listener {
 	authority := trust.Authority(config.Authority)
 
@@ -160,12 +173,17 @@ func New(inner net.Listener, config Config) net.Listener {
 		panic(fmt.Sprintf("listen: there is no TLS level %d", config.TLS))
 	}
 
+	if !trust.KeyLevel(int(config.Certificates)) {
+		panic(fmt.Sprintf("listen: there is no key level %d", config.Certificates))
+	}
+
 	return &listener{
 		Listener:  inner,
 		shared:    shared,
 		identity:  config.Identity,
 		authority: authority,
 		keys:      config.Keys,
+		level:     config.Certificates,
 	}
 }
 
@@ -224,7 +242,9 @@ func (l *listener) present(conn *trust.Bounded) (*tls.Certificate, error) {
 // end when its certificate does; or to the keys, under which nothing ends.
 func (l *listener) verify(conn *trust.Bounded, state tls.ConnectionState) error {
 	if l.keys == nil {
-		err := l.authority.Verify(state.PeerCertificates, trust.Client, errNotOfTheAuthority)
+		err := l.authority.Verify(
+			state.PeerCertificates, trust.Client, errNotOfTheAuthority, int(l.level), errWeakKey,
+		)
 		if err == nil {
 			conn.Until(state.PeerCertificates[0].NotAfter)
 		}
@@ -242,5 +262,7 @@ func (l *listener) verify(conn *trust.Bounded, state tls.ConnectionState) error 
 		return fmt.Errorf("%w: %w", errKeyRefused, err)
 	}
 
-	return nil
+	// Last, as under an authority, and of its own key alone: it is known by
+	// that key and by no chain.
+	return trust.Held(int(l.level), [][]*x509.Certificate{state.PeerCertificates[:1]}, errWeakKey)
 }

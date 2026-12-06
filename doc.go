@@ -13,10 +13,20 @@
 //
 //   - sends https only. A request with another scheme fails with
 //     [ErrCleartext], unless [Config.Cleartext];
-//   - speaks TLS 1.3 and agrees its keys with a post-quantum hybrid exchange,
-//     or not at all ([HybridOnly]). [Classical] and [Legacy] give that up for
-//     every connection of the transport that names them, and for no other: a
-//     program that needs two levels makes two transports;
+//   - speaks TLS 1.3 and agrees its keys with the curve P-384 and ML-KEM-1024
+//     together, or not at all ([HybridP384]). [AnyHybrid], [Classical] and
+//     [Legacy] each give something of that up for every connection of the
+//     transport that names them, and for no other: a program that needs two
+//     levels makes two transports;
+//   - takes a server known by keys of ML-DSA-87 or of the curve P-521, and
+//     by no other ([StrongestKeys]): its certificate's and, under roots or
+//     an authority, that of every certificate of a chain that vouches for
+//     it, the root's included. Any other server fails the handshake with
+//     [ErrWeakKey], unless [Config.Certificates] names [LongKeys] or
+//     [AnyKeys]. No public authority issues such a chain: the zero Config
+//     is for servers under an authority of the program's own, and a
+//     transport for the public web names AnyKeys, and most often AnyHybrid
+//     with it;
 //   - fails with [ErrStalled] an exchange the server leaves waiting for a
 //     minute: a request it has stopped taking, one whose response has not
 //     begun, and the read of a response body that gets no byte
