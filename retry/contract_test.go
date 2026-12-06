@@ -17,7 +17,7 @@ package retry_test
 //     whole body again;
 //   - nothing is sent again once the request's context is done, for a
 //     certificate that is not trusted, or for what xhttp refuses: ErrOffline,
-//     ErrCleartext, ErrHandshakeRefused, ErrPinMismatch;
+//     ErrCleartext, ErrHandshakeRefused, ErrPinMismatch, ErrWeakKey;
 //     nor a request with no URL or no header map (RoundTripper: "The
 //     Request's URL and Header fields must be initialized");
 //   - a lookup that failed is sent again, one that found no host included;
@@ -581,6 +581,12 @@ func TestWhatNoAttemptChangesIsNotRetried(t *testing.T) {
 			pinned,
 			"https://server.test/",
 			func(err error) bool { return errors.Is(err, xhttp.ErrPinMismatch) },
+		},
+		// The certificate httptest gives a server is of RSA, 2048 bits.
+		"a server known by a key the level does not take": {
+			xhttp.NewTransport(trusting),
+			untrusted.URL,
+			func(err error) bool { return errors.Is(err, xhttp.ErrWeakKey) },
 		},
 	} {
 		t.Run(name, func(t *testing.T) {

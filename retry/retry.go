@@ -423,7 +423,7 @@ func unsent(err error) bool {
 // so of any host.
 func permanent(err error) bool {
 	for _, refusal := range []error{
-		xhttp.ErrOffline, xhttp.ErrCleartext, xhttp.ErrHandshakeRefused, xhttp.ErrPinMismatch,
+		xhttp.ErrOffline, xhttp.ErrCleartext, xhttp.ErrHandshakeRefused, xhttp.ErrPinMismatch, xhttp.ErrWeakKey,
 	} {
 		if errors.Is(err, refusal) {
 			return true

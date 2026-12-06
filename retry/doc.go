@@ -48,9 +48,10 @@
 // A failure no further attempt changes: the request's context is done; the
 // certificate is not trusted; xhttp refused the request (xhttp.ErrOffline,
 // xhttp.ErrCleartext), the server refused the TLS handshake
-// (xhttp.ErrHandshakeRefused), or it is not the server a transport is pinned
-// to (xhttp.ErrPinMismatch); the request has no URL or no header map, which
-// an http.RoundTripper is owed. Every other error is taken for one that may
+// (xhttp.ErrHandshakeRefused), it is not the server a transport is pinned to
+// (xhttp.ErrPinMismatch), or it is known by a key the transport's level does
+// not take (xhttp.ErrWeakKey); the request has no URL or no header map,
+// which an http.RoundTripper is owed. Every other error is taken for one that may
 // pass, one of the request's own making included: net/http gives those no
 // type to tell them by. So is a host that does not resolve: a machine that
 // cannot reach its resolver for now can be told of any host that there is
