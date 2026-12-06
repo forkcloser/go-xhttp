@@ -101,7 +101,9 @@ func NewPin(server, fingerprint string) (Pin, error) {
 //
 // The server is written as for [NewPin]. A key is one a certificate can
 // hold, of the type crypto/x509 gives a certificate's ([x509.Certificate],
-// PublicKey): an *rsa.PublicKey, an *ecdsa.PublicKey, an ed25519.PublicKey.
+// PublicKey): an *ecdsa.PublicKey, a *mldsa.PublicKey, an *rsa.PublicKey, an
+// ed25519.PublicKey. Which of them a transport then takes is its
+// [KeyLevel]'s to say.
 // One key at least is needed, and
 // several are for the time a server's key is being replaced: the one it
 // has, and the one it will have, given to the transport ahead of the day.

@@ -26,3 +26,27 @@ const (
 	// included, for a server that has nothing better.
 	Legacy
 )
+
+// KeyLevel is what a transport's connections accept of the keys a server
+// is known by: the key of its certificate and, where a chain of
+// certificates vouches for it, the key of each of them, the root's
+// included. A server is as good as the best chain there is to it. The zero
+// value is the strictest, and each one after it gives something up.
+type KeyLevel int
+
+const (
+	// StrongestKeys is ML-DSA-87 and the curve P-521, the largest of each
+	// kind crypto/x509 verifies, and no other key; and under the root
+	// every certificate is signed with ML-DSA-87, or with ECDSA and
+	// SHA-512. No public authority issues such a chain: it is for servers
+	// under an authority of the program's own.
+	StrongestKeys KeyLevel = iota
+	// LongKeys is, as well, the curve P-384, RSA from 3072 bits, and
+	// ML-DSA-44 and ML-DSA-65, signed with whatever crypto/x509 verifies:
+	// no curve of 256 bits, Ed25519 included, and no shorter RSA.
+	LongKeys
+	// AnyKeys is any key crypto/x509 verifies, the curve P-256, Ed25519
+	// and RSA of 2048 bits included: what most servers of the public web
+	// have.
+	AnyKeys
+)

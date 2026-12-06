@@ -92,7 +92,7 @@ func named(t *testing.T, written ...string) []*url.URL {
 func issued(t *testing.T, authority tls.Certificate, change func(*x509.Certificate)) tls.Certificate {
 	t.Helper()
 
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	key, err := ecdsa.GenerateKey(elliptic.P521(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}

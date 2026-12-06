@@ -24,6 +24,7 @@ client.Transport = retry.NewTransport(client.Transport, retry.Options{Retries: 3
 | Proxy | the environment's; credentials for it over https only, or to a loopback address (`127.0.0.1`, `[::1]`; not the name `localhost`), `ErrCleartext` otherwise | `Config.Proxy`, `Config.Cleartext` |
 | Trust | the system's roots | `Config.Roots`; or `Config.Pin`, one server by its certificate's fingerprint or by its public key, and no other host, `ErrPinMismatch` otherwise; or `Config.Authority`, the servers of an authority of your own by the URI in their certificates, `ErrAuthorityMismatch` otherwise |
 | TLS | `HybridP384`: TLS 1.3, and one key exchange, the curve P-384 with ML-KEM-1024 | `Config.TLS`, for the whole transport: `AnyHybrid`, the hybrids of ML-KEM-768 as well; `Classical`, P-384 or P-521 alone as well; `Legacy`, TLS as Go defaults it |
+| Certificate keys | `StrongestKeys`: ML-DSA-87 or the curve P-521 for every key of a chain, the root's included, each certificate under the root signed with ML-DSA-87 or with ECDSA and SHA-512; under a pin, for the server's own key; `ErrWeakKey` otherwise | `Config.Certificates`, for the whole transport: `LongKeys`, the curve P-384, RSA from 3072 bits and the smaller ML-DSA as well; `AnyKeys`, whatever Go verifies |
 | Silent server | a request the server stops taking for a minute, a response that has not begun a minute after the request was sent, or a read of its body that waits a minute for a byte, fails with `ErrStalled` | `Config.StallTimeout`, negative to wait for ever |
 | Redirects | none from https to anything else, under any client; at most 10 under `NewClient` | a client of your own, for another limit |
 | Credential | sent over https to the hosts it names, and to no other, nor after a redirect from a host it does not name | the hosts given to `NewCredential` |
@@ -35,6 +36,25 @@ program that reaches hosts at two levels makes two transports. A TLS
 handshake that fails for another reason than the server's certificate or the
 network is `ErrHandshakeRefused`, the one sentinel to test before naming a
 weaker level for that server.
+
+The zero `Config` is for servers of your own. Its one key exchange, the
+curve P-384 with ML-KEM-1024, is the only one Go has whose two halves both
+stand; a Go server has it, and few others do yet. Its keys, ML-DSA-87 or
+P-521 from the root down, are what no public authority issues. A server of
+the public web is reached by a transport that says what it gives up:
+
+```go
+client := xhttp.NewClient(xhttp.Config{TLS: xhttp.AnyHybrid, Certificates: xhttp.AnyKeys})
+```
+
+`AnyHybrid` still agrees its keys with ML-KEM, at its middle size and with a
+curve of 256 bits. A server that has no hybrid is `Classical`'s when it
+offers P-384 or P-521, and `Legacy`'s when all it offers is an exchange of
+256 bits, as many still do. `AnyKeys` takes the certificates the public web
+has: the curve P-256, Ed25519 and RSA of 2048 bits are among them. A server is as
+good as the best chain there is to it, so one chain the level takes is
+enough, beside others it does not. `ErrWeakKey` says which certificate was
+refused, and for what.
 
 ## One server, by its certificate
 
@@ -172,8 +192,11 @@ err := server.Serve(listener)
   written to the server's `ErrorLog`, and the client is told with an alert
   of TLS, which a transport of this module reports as `ErrIdentityRefused`
   when the alert reaches it.
-- `Config.TLS` is a transport's level. The server keeps its timeouts, the
-  time it gives a handshake among them, and HTTP/2.
+- `Config.TLS` and `Config.Certificates` are a transport's levels, with the
+  same zero values: a client that offers no key exchange of the first, or
+  is known by a key the second does not take, completes no handshake. The
+  server keeps its timeouts, the time it gives a handshake among them, and
+  HTTP/2.
 
 Where the two sides know each other by a key alone, `Keys` takes the place
 of the listener's `Authority`, and the transport has a pin of the server's

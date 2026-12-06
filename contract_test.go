@@ -111,7 +111,7 @@ func secure(t *testing.T, handler http.HandlerFunc, configure func(*tls.Config))
 		configure(server.TLS)
 	}
 
-	server.StartTLS()
+	startTLS(t, server)
 	t.Cleanup(server.Close)
 
 	roots := x509.NewCertPool()
@@ -553,7 +553,7 @@ func versions(t *testing.T, run func(t *testing.T, major int, serve func(http.Ha
 					config.Cleartext = true
 				} else {
 					server.EnableHTTP2 = true
-					server.StartTLS()
+					startTLS(t, server)
 
 					config.Roots = x509.NewCertPool()
 					config.Roots.AddCert(server.Certificate())
@@ -1357,6 +1357,9 @@ func TestCredentialGoesToItsHostsOnly(t *testing.T) {
 	}, nil)
 
 	back.Store(&first.URL)
+
+	// One pool for the two servers, each with a certificate of its own.
+	roots.AddCert(first.Certificate())
 
 	plain := httptest.NewServer(record(&elsewhere))
 	t.Cleanup(plain.Close)

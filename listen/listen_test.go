@@ -117,7 +117,7 @@ func named(t *testing.T, written ...string) []*url.URL {
 func made(t *testing.T, template *x509.Certificate, parent *tls.Certificate) *tls.Certificate {
 	t.Helper()
 
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	key, err := ecdsa.GenerateKey(elliptic.P521(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -656,6 +656,10 @@ func TestWhatAConfigCannotSay(t *testing.T) {
 		"an Authority and Keys":         {inner, listen.Config{Identity: identity, Authority: known, Keys: keys}},
 		"a level there is none of":      {inner, listen.Config{Identity: identity, Authority: known, TLS: xhttp.Legacy + 1}},
 		"a level below the first":       {inner, listen.Config{Identity: identity, Keys: keys, TLS: -1}},
+		"a key level there is none of": {
+			inner, listen.Config{Identity: identity, Authority: known, Certificates: xhttp.AnyKeys + 1},
+		},
+		"a key level below the first": {inner, listen.Config{Identity: identity, Keys: keys, Certificates: -1}},
 	} {
 		if !panics(refused.inner, refused.config) {
 			t.Errorf("%s: New did not panic", name)
@@ -663,10 +667,12 @@ func TestWhatAConfigCannotSay(t *testing.T) {
 	}
 
 	for name, taken := range map[string]listen.Config{
-		"an Authority":           {Identity: identity, Authority: known},
-		"Keys":                   {Identity: identity, Keys: keys},
-		"an Authority at Legacy": {Identity: identity, Authority: known, TLS: xhttp.Legacy},
-		"Keys at Classical":      {Identity: identity, Keys: keys, TLS: xhttp.Classical},
+		"an Authority":             {Identity: identity, Authority: known},
+		"Keys":                     {Identity: identity, Keys: keys},
+		"an Authority at Legacy":   {Identity: identity, Authority: known, TLS: xhttp.Legacy},
+		"Keys at Classical":        {Identity: identity, Keys: keys, TLS: xhttp.Classical},
+		"an Authority at LongKeys": {Identity: identity, Authority: known, Certificates: xhttp.LongKeys},
+		"Keys at AnyKeys":          {Identity: identity, Keys: keys, Certificates: xhttp.AnyKeys},
 	} {
 		if panics(inner, taken) {
 			t.Errorf("%s: New panicked", name)
@@ -1274,6 +1280,8 @@ func TestAClientKnownByItsKey(t *testing.T) {
 
 	started := serve(t, listen.Config{
 		Identity: always(alone(t, yesterday())),
+		// For the client whose key is of another kind.
+		Certificates: xhttp.AnyKeys,
 		Keys: func(key crypto.PublicKey) error {
 			asked.Add(1)
 
@@ -1478,6 +1486,223 @@ func TestTheLevelIsATransports(t *testing.T) {
 				t.Errorf("%s served a client that offers %s", name, offered)
 			}
 		}
+	}
+}
+
+// TestAClientIsHeldToTheKeyLevel: under an Authority a client is served by
+// the levels that take every key of its chain, the root's included, and
+// under Keys by those that take its own, whatever it presents above it; a
+// stricter level completes no handshake and says why in the ErrorLog. The
+// keys are the last a client is held to: the program has been asked by
+// then, and a client it refuses is refused for that.
+func TestAClientIsHeldToTheKeyLevel(t *testing.T) {
+	t.Parallel()
+
+	const refusal = "a key the listener's level does not take"
+
+	on := func(curve elliptic.Curve) crypto.Signer {
+		key, err := ecdsa.GenerateKey(curve, rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return key
+	}
+
+	levels := []xhttp.KeyLevel{xhttp.StrongestKeys, xhttp.LongKeys, xhttp.AnyKeys}
+
+	for name, chain := range map[string]struct {
+		root, client elliptic.Curve
+		from         xhttp.KeyLevel
+	}{
+		"P-521":                        {elliptic.P521(), elliptic.P521(), xhttp.StrongestKeys},
+		"a client on P-384":            {elliptic.P521(), elliptic.P384(), xhttp.LongKeys},
+		"an authority on P-384":        {elliptic.P384(), elliptic.P521(), xhttp.LongKeys},
+		"a client on P-256":            {elliptic.P521(), elliptic.P256(), xhttp.AnyKeys},
+		"an authority on P-256":        {elliptic.P256(), elliptic.P521(), xhttp.AnyKeys},
+		"P-256 under P-384, both ways": {elliptic.P384(), elliptic.P256(), xhttp.AnyKeys},
+	} {
+		authority := around(t, on(chain.root), &x509.Certificate{
+			Subject:               pkix.Name{CommonName: "an authority"},
+			NotBefore:             time.Now().Add(-time.Hour),
+			NotAfter:              tomorrow(),
+			KeyUsage:              x509.KeyUsageCertSign,
+			BasicConstraintsValid: true,
+			IsCA:                  true,
+		}, nil)
+
+		roots := x509.NewCertPool()
+		roots.AddCert(authority.Leaf)
+
+		known := around(t, on(chain.client), &x509.Certificate{
+			Subject:     pkix.Name{CommonName: "a client"},
+			NotBefore:   time.Now().Add(-time.Hour),
+			NotAfter:    tomorrow(),
+			KeyUsage:    x509.KeyUsageDigitalSignature,
+			ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+			URIs:        named(t, web),
+		}, authority)
+
+		for _, level := range levels {
+			started := serve(t, listen.Config{
+				Identity:     always(server(t, authority, tomorrow())),
+				Authority:    under(roots, onlyWeb),
+				Certificates: level,
+			}, nil, nil)
+
+			got, err := ask(t, plain(t, known, nil), started.url)
+
+			if level >= chain.from {
+				served(t, name+", an Authority", got, err, known)
+
+				continue
+			}
+
+			if err == nil || started.requests.Load() != 0 {
+				t.Errorf("%s, an Authority at level %d: served, %v", name, level, err)
+			}
+
+			until(
+				t,
+				name+": the refusal is written",
+				func() bool { return strings.Contains(started.log.String(), refusal) },
+			)
+		}
+	}
+
+	for name, client := range map[string]struct {
+		curve elliptic.Curve
+		from  xhttp.KeyLevel
+	}{
+		"a key on P-521": {elliptic.P521(), xhttp.StrongestKeys},
+		"a key on P-384": {elliptic.P384(), xhttp.LongKeys},
+		"a key on P-256": {elliptic.P256(), xhttp.AnyKeys},
+	} {
+		known := around(t, on(client.curve), bare(tomorrow()), nil)
+
+		for _, level := range levels {
+			var asked atomic.Int32
+
+			started := serve(t, listen.Config{
+				Identity:     always(alone(t, tomorrow())),
+				Certificates: level,
+				Keys: func(crypto.PublicKey) error {
+					asked.Add(1)
+
+					return nil
+				},
+			}, nil, nil)
+
+			got, err := ask(t, plain(t, known, nil), started.url)
+
+			if level >= client.from {
+				served(t, name+", under Keys", got, err, known)
+
+				if asked.Load() != 1 {
+					t.Errorf("%s at level %d: the program was asked %d times, want once", name, level, asked.Load())
+				}
+
+				continue
+			}
+
+			if err == nil || started.requests.Load() != 0 || asked.Load() != 1 {
+				t.Errorf(
+					"%s at level %d: served, %v, and the program was asked %d times, want once",
+					name,
+					level,
+					err,
+					asked.Load(),
+				)
+			}
+
+			until(
+				t,
+				name+": the refusal is written",
+				func() bool { return strings.Contains(started.log.String(), refusal) },
+			)
+		}
+	}
+
+	lesser := func(name string, parent *tls.Certificate) *tls.Certificate {
+		return around(t, on(elliptic.P256()), &x509.Certificate{
+			Subject:               pkix.Name{CommonName: name},
+			NotBefore:             time.Now().Add(-time.Hour),
+			NotAfter:              tomorrow(),
+			KeyUsage:              x509.KeyUsageCertSign,
+			BasicConstraintsValid: true,
+			IsCA:                  true,
+		}, parent)
+	}
+
+	// Its own key alone: what it presents above its certificate, on lesser
+	// keys, is not what a client known by its key is known by.
+	below := around(
+		t,
+		on(elliptic.P521()),
+		bare(tomorrow()),
+		lesser("between, on P-256", lesser("a root on P-256", nil)),
+	)
+
+	if presented := len(below.Certificate); presented != 2 {
+		t.Fatalf("the client presents %d certificates, want its own and the one above it", presented)
+	}
+
+	started := serve(t, listen.Config{
+		Identity: always(alone(t, tomorrow())),
+		Keys:     holding(below.Leaf.PublicKey),
+	}, nil, nil)
+
+	got, err := ask(t, plain(t, below, nil), started.url)
+
+	served(t, "a key on P-521 under keys on P-256, under Keys", got, err, below)
+
+	// A client the program refuses is refused for that, whatever its key,
+	// and so is one the authority's function refuses.
+	stranger := around(t, on(elliptic.P256()), bare(tomorrow()), nil)
+
+	started = serve(t, listen.Config{
+		Identity: always(alone(t, tomorrow())),
+		Keys:     holding(alone(t, tomorrow()).Leaf.PublicKey),
+	}, nil, nil)
+
+	if _, err = ask(t, plain(t, stranger, nil), started.url); err == nil {
+		t.Error("a client the program does not know was served")
+	}
+
+	until(t, "the program's refusal is written", func() bool {
+		return strings.Contains(started.log.String(), "not a client the program knows by its key")
+	})
+
+	if strings.Contains(started.log.String(), refusal) {
+		t.Errorf("a client the program does not know was refused for its key:\n%s", started.log)
+	}
+
+	authority, roots := root(t)
+
+	elsewhere := around(t, on(elliptic.P256()), &x509.Certificate{
+		Subject:     pkix.Name{CommonName: "a client of another name"},
+		NotBefore:   time.Now().Add(-time.Hour),
+		NotAfter:    tomorrow(),
+		KeyUsage:    x509.KeyUsageDigitalSignature,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		URIs:        named(t, billing),
+	}, authority)
+
+	started = serve(t, listen.Config{
+		Identity:  always(server(t, authority, tomorrow())),
+		Authority: under(roots, onlyWeb),
+	}, nil, nil)
+
+	if _, err = ask(t, plain(t, elsewhere, nil), started.url); err == nil {
+		t.Error("a client the authority's function refuses was served")
+	}
+
+	until(t, "the authority's refusal is written", func() bool {
+		return strings.Contains(started.log.String(), "not a client of the authority")
+	})
+
+	if strings.Contains(started.log.String(), refusal) {
+		t.Errorf("a client the authority's function refuses was refused for its key:\n%s", started.log)
 	}
 }
 

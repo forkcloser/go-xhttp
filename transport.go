@@ -3,6 +3,7 @@ package xhttp
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -55,7 +56,8 @@ type transport struct {
 
 // NewTransport returns a transport under config, with a connection pool of
 // its own. Its CloseIdleConnections is the one http.Client calls. It panics
-// on a TLSLevel there is none of, and on what a Config cannot say together:
+// on a TLSLevel or a KeyLevel there is none of, and on what a Config cannot
+// say together:
 // a Pin with Roots, a Proxy or Cleartext; an Identity with a Proxy or
 // Cleartext; an Authority with Roots, a Pin, a Proxy or Cleartext.
 func NewTransport(config Config) http.RoundTripper {
@@ -177,11 +179,28 @@ func tlsConfig(config Config) *tls.Config {
 	// #nosec G402 -- Legacy is Go's own floor, and a transport gets it only by name
 	made := &tls.Config{RootCAs: config.Roots}
 
+	if !trust.KeyLevel(int(config.Certificates)) {
+		panic(fmt.Sprintf("xhttp: there is no key level %d", config.Certificates))
+	}
+
+	// crypto/tls calls it for every handshake, a resumed one included, once
+	// it has verified what it verifies: the chains it found are in the state.
+	made.VerifyConnection = func(state tls.ConnectionState) error {
+		return trust.Held(int(config.Certificates), state.VerifiedChains, ErrWeakKey)
+	}
+
 	if config.Pin.set {
 		// The pin is what verifies, in place of the chain, the name and the
 		// dates: crypto/tls calls VerifyConnection whatever this is set to.
 		made.InsecureSkipVerify = true // #nosec G402 -- VerifyConnection holds every handshake to the pin
-		made.VerifyConnection = config.Pin.verify
+		made.VerifyConnection = func(state tls.ConnectionState) error {
+			if err := config.Pin.verify(state); err != nil {
+				return err
+			}
+
+			// Known by its key and by no chain: the key is all there is.
+			return trust.Held(int(config.Certificates), [][]*x509.Certificate{state.PeerCertificates[:1]}, ErrWeakKey)
+		}
 	}
 
 	if !trust.Level(made, int(config.TLS)) {
@@ -379,7 +398,7 @@ func (h *handshakes) refused(err error) error {
 // no refusal.
 func named(err error) bool {
 	return errors.Is(err, ErrPinMismatch) || errors.Is(err, ErrAuthorityMismatch) ||
-		errors.Is(err, ErrIdentity) || errors.Is(err, ErrExpired)
+		errors.Is(err, ErrWeakKey) || errors.Is(err, ErrIdentity) || errors.Is(err, ErrExpired)
 }
 
 func untrusted(err error) bool {

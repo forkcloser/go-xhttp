@@ -10,10 +10,20 @@ import (
 )
 
 // Config is what varies between transports. The zero value is the baseline:
-// https only, HybridOnly, the system's roots, the environment's proxy.
+// https only, HybridP384, StrongestKeys, the system's roots, the
+// environment's proxy.
 type Config struct {
 	// TLS is the level of every connection the transport makes.
 	TLS TLSLevel
+	// Certificates is the level of the keys a server is known by, on every
+	// connection the transport makes, to an https proxy included: under
+	// roots and under an Authority the keys of a chain that vouches for
+	// the server, the root's among them, and under a Pin the server's own
+	// key. A server whose keys it does not take fails the handshake with
+	// [ErrWeakKey]. Under roots the chains are those crypto/x509 found: all
+	// of them under Roots, and under the system's what the system's own
+	// verifier gives, which on macOS is one.
+	Certificates KeyLevel
 	// Roots is the certificate authorities trusted, each server by its host
 	// name; the system's when nil.
 	Roots *x509.CertPool

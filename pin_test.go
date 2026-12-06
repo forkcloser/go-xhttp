@@ -64,7 +64,7 @@ import (
 func device(t *testing.T, parent *tls.Certificate) (tls.Certificate, string) {
 	t.Helper()
 
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	key, err := ecdsa.GenerateKey(elliptic.P521(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}

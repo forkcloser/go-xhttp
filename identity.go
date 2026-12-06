@@ -29,8 +29,10 @@ type presenter struct {
 	identity func() (*tls.Certificate, error)
 	// The zero one for a transport whose servers crypto/tls verifies.
 	authority trust.Authority
-	dial      dialer
-	shared    *tls.Config
+	// The level of the keys the authority's servers are held to.
+	keys   KeyLevel
+	dial   dialer
+	shared *tls.Config
 	// dated is unset under a Pin, where no date is consulted, the server's
 	// or the client's: a pinned server is known by its key, by a client
 	// whose clock may be wrong.
@@ -51,6 +53,7 @@ func presenting(config Config, dial dialer) dialer {
 	return (&presenter{
 		identity:  config.Identity,
 		authority: trust.Authority(config.Authority),
+		keys:      config.Certificates,
 		dial:      dial,
 		shared:    shared,
 		dated:     !config.Pin.set,
@@ -86,7 +89,9 @@ func (p *presenter) connect(ctx context.Context, network, address string) (net.C
 		// any does.
 		own.InsecureSkipVerify = true // #nosec G402 -- VerifyConnection holds every handshake to the authority
 		own.VerifyConnection = func(state tls.ConnectionState) error {
-			refusal := p.authority.Verify(state.PeerCertificates, trust.Server, ErrAuthorityMismatch)
+			refusal := p.authority.Verify(
+				state.PeerCertificates, trust.Server, ErrAuthorityMismatch, int(p.keys), ErrWeakKey,
+			)
 			if refusal == nil {
 				conn.Until(state.PeerCertificates[0].NotAfter)
 			}

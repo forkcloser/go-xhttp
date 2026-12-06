@@ -71,7 +71,7 @@ var errNoKey = errors.New("the key is not there")
 func vouching(t *testing.T) (tls.Certificate, *x509.CertPool) {
 	t.Helper()
 
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	key, err := ecdsa.GenerateKey(elliptic.P521(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -117,7 +117,7 @@ func client(
 		usage = []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}
 	}
 
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	key, err := ecdsa.GenerateKey(elliptic.P521(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -249,7 +249,7 @@ func demand(
 		}
 	}
 
-	server.StartTLS()
+	startTLS(t, server)
 	t.Cleanup(server.Close)
 
 	made.address = server.URL
@@ -988,7 +988,7 @@ func TestAWebsocketIsAskedOverHTTP1WithAnIdentity(t *testing.T) {
 		_, _ = io.WriteString(w, r.Proto)
 	}))
 	plain.EnableHTTP2 = true
-	plain.StartTLS()
+	startTLS(t, plain)
 	t.Cleanup(plain.Close)
 
 	roots := x509.NewCertPool()
