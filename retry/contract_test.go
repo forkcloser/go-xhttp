@@ -24,25 +24,28 @@ package retry_test
 //   - a request that is not sent again keeps the answer it has, as its
 //     transport gave it: the response whatever the status, or the error
 //     unchanged. That is when no retry is left, when Retry-After asks for
-//     more than MaxBackoff, when the context is done already or its deadline
-//     falls no later than the wait would end, and when GetBody fails;
+//     more than MaxRetryAfter, when the context is done already or its
+//     deadline falls no later than the wait would end, and when GetBody
+//     fails;
 //   - a response given up on to wait is closed and not read: what the
 //     server has yet to send of it is not waited for. A context cancelled
 //     during the wait ends it, and the error is the context's, holding the
 //     attempt's error if it had one;
 //   - the wait before a retry is drawn evenly between three quarters and
 //     five quarters of Backoff doubled each time up to MaxBackoff, or to
-//     MaxBackoff when that is less: no wait is longer, and they do not
-//     gather on it. A Retry-After that asks for longer is obeyed (RFC 9110,
+//     MaxBackoff when that is less: no wait of the backoff's is longer,
+//     and they do not gather on it. A Retry-After that asks for longer is obeyed (RFC 9110,
 //     10.2.3: "how long the user agent ought to wait"), drawn evenly from
-//     what it asks to a quarter more, or to MaxBackoff. It asks as a delay,
-//     which is digits and nothing else (delay-seconds = 1*DIGIT), or as a
-//     date; a value that is neither asks for nothing;
+//     what it asks to a quarter more, or to MaxRetryAfter, which is
+//     MaxBackoff when none is named and a bound of its own when one is,
+//     above MaxBackoff or below. It asks as a delay, which is digits and
+//     nothing else (delay-seconds = 1*DIGIT), or as a date; a value that is
+//     neither asks for nothing;
 //   - Options.Delay draws the same wait for a retry, the first being 1,
 //     after a response, whatever its status, or after none: false and no
-//     wait when Retry-After asks for more than MaxBackoff. Retries and
+//     wait when Retry-After asks for more than MaxRetryAfter. Retries and
 //     Statuses change nothing of it and are not read; it panics on a
-//     retry below 1 and on a negative Backoff or MaxBackoff;
+//     retry below 1 and on a negative Backoff, MaxBackoff or MaxRetryAfter;
 //   - an attempt that failed has no answer: a response its base gave with
 //     the error is closed, and its Retry-After is not read (net/http's
 //     client: "RoundTripper returned a response & error; ignoring
@@ -59,9 +62,9 @@ package retry_test
 //     *url.Error included (net/url: "Error reports an error and the
 //     operation and URL that caused it");
 //   - the zero Options sends each request once; a nil base panics, and so
-//     does a negative Retries, Backoff or MaxBackoff, and a status that is
-//     not three digits (net/http, checkWriteHeaderCode: "we only enforce
-//     that it's three digits").
+//     does a negative Retries, Backoff, MaxBackoff or MaxRetryAfter, and a
+//     status that is not three digits (net/http, checkWriteHeaderCode: "we
+//     only enforce that it's three digits").
 
 import (
 	"context"
@@ -964,8 +967,12 @@ func TestNewTransportRefusesANegativeOption(t *testing.T) {
 		"a negative Retries":        {Retries: -1},
 		"a negative Backoff":        {Retries: 1, Backoff: -1},
 		"a negative MaxBackoff":     {Retries: 1, MaxBackoff: -1},
+		"a negative MaxRetryAfter":  {Retries: 1, MaxRetryAfter: -1},
 		"the most negative Retries": {Retries: math.MinInt},
 		"the most negative Backoff": {Backoff: math.MinInt64},
+		"the most negative MaxRetryAfter": {
+			Retries: 1, Backoff: time.Second, MaxBackoff: time.Second, MaxRetryAfter: math.MinInt64,
+		},
 	} {
 		if !panics(options) {
 			t.Errorf("%s: NewTransport did not panic", name)
@@ -974,8 +981,11 @@ func TestNewTransportRefusesANegativeOption(t *testing.T) {
 
 	for name, options := range map[string]retry.Options{
 		"zeros":                     {},
-		"a nanosecond of each wait": {Retries: 1, Backoff: 1, MaxBackoff: 1},
-		"the largest of each":       {Retries: math.MaxInt, Backoff: math.MaxInt64, MaxBackoff: math.MaxInt64},
+		"a nanosecond of each wait": {Retries: 1, Backoff: 1, MaxBackoff: 1, MaxRetryAfter: 1},
+		"the largest of each": {
+			Retries: math.MaxInt, Backoff: math.MaxInt64, MaxBackoff: math.MaxInt64, MaxRetryAfter: math.MaxInt64,
+		},
+		"a MaxRetryAfter under MaxBackoff": {Retries: 1, MaxBackoff: time.Minute, MaxRetryAfter: time.Second},
 	} {
 		if panics(options) {
 			t.Errorf("%s: NewTransport panicked", name)

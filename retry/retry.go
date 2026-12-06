@@ -32,9 +32,12 @@ type Options struct {
 	Retries int
 	// Backoff is the wait before the first retry. Zero is half a second.
 	Backoff time.Duration
-	// MaxBackoff is the longest wait before a retry, and the longest
-	// Retry-After obeyed. Zero is 30 seconds.
+	// MaxBackoff is the longest wait of the backoff's. Zero is 30 seconds.
 	MaxBackoff time.Duration
+	// MaxRetryAfter is the longest Retry-After obeyed: a response that asks
+	// for more is the answer, and its request is not sent again. Zero is
+	// MaxBackoff.
+	MaxRetryAfter time.Duration
 	// Statuses are the response statuses a request is sent again for,
 	// which a protocol that names its own sets. None is 408, 429, 500,
 	// 502, 503 and 504.
@@ -51,7 +54,7 @@ func NewTransport(base http.RoundTripper, options Options) http.RoundTripper {
 		panic("retry: NewTransport needs a transport to carry the attempts")
 	}
 
-	if options.Retries < 0 || options.Backoff < 0 || options.MaxBackoff < 0 {
+	if options.Retries < 0 || options.Backoff < 0 || options.MaxBackoff < 0 || options.MaxRetryAfter < 0 {
 		panic(fmt.Sprintf("retry: NewTransport needs Options with no negative field, and was given %+v", options))
 	}
 
@@ -87,22 +90,25 @@ func NewTransport(base http.RoundTripper, options Options) http.RoundTripper {
 // given retry, the first being 1, after an attempt that resp answered, or
 // one that failed when resp is nil: the wait of the package doc, drawn anew
 // at each call. When resp asks, with Retry-After, for longer than
-// MaxBackoff, ok is false and there is no wait: a transport does not send
-// again then.
+// MaxRetryAfter, ok is false and there is no wait: a transport does not
+// send again then.
 //
 // It is for a caller that sends again in its own time, a queue emptied at
 // intervals for one, and owes a server the same waits. Whether there is
 // anything to send again is that caller's to know: Retries, Statuses and
 // the status of resp have no part in the wait, and are not read.
 //
-// Delay panics on a retry below 1, and on a negative Backoff or MaxBackoff.
+// Delay panics on a retry below 1, and on a negative Backoff, MaxBackoff or
+// MaxRetryAfter.
 func (o Options) Delay(retry int, resp *http.Response) (wait time.Duration, ok bool) {
-	if retry < 1 || o.Backoff < 0 || o.MaxBackoff < 0 {
+	if retry < 1 || o.Backoff < 0 || o.MaxBackoff < 0 || o.MaxRetryAfter < 0 {
 		panic(fmt.Sprintf(
-			"retry: Delay needs a retry from 1, the first, and no negative wait, and was given retry %d, Backoff %v, MaxBackoff %v",
+			"retry: Delay needs a retry from 1, the first, and no negative wait, and was given retry %d, "+
+				"Backoff %v, MaxBackoff %v, MaxRetryAfter %v",
 			retry,
 			o.Backoff,
 			o.MaxBackoff,
+			o.MaxRetryAfter,
 		))
 	}
 
@@ -112,7 +118,7 @@ func (o Options) Delay(retry int, resp *http.Response) (wait time.Duration, ok b
 // waits are the waits of Options whose own are not negative: what they name,
 // or the default.
 func (o Options) waits() waits {
-	made := waits{first: o.Backoff, longest: o.MaxBackoff}
+	made := waits{first: o.Backoff, longest: o.MaxBackoff, obeys: o.MaxRetryAfter}
 
 	if made.first == 0 {
 		made.first = defaultBackoff
@@ -120,6 +126,11 @@ func (o Options) waits() waits {
 
 	if made.longest == 0 {
 		made.longest = defaultMaxBackoff
+	}
+
+	// After MaxBackoff has its own default, which this one is then.
+	if made.obeys == 0 {
+		made.obeys = made.longest
 	}
 
 	return made
@@ -132,10 +143,12 @@ type transport struct {
 	statuses []int
 }
 
-// waits are the first and the longest wait before a retry.
+// waits are the first and the longest wait of the backoff's, and the longest
+// Retry-After obeyed.
 type waits struct {
 	first   time.Duration
 	longest time.Duration
+	obeys   time.Duration
 }
 
 // RoundTrip implements http.RoundTripper.
@@ -260,7 +273,7 @@ func (w waits) before(retry int, resp *http.Response) (time.Duration, bool) {
 	if resp != nil {
 		var obeyed bool
 
-		if asked, obeyed = retryAfter(resp.Header.Get("Retry-After"), w.longest); !obeyed {
+		if asked, obeyed = retryAfter(resp.Header.Get("Retry-After"), w.obeys); !obeyed {
 			return 0, false
 		}
 	}
@@ -269,7 +282,7 @@ func (w waits) before(retry int, resp *http.Response) (time.Duration, bool) {
 	// away together would otherwise come back together.
 	const most = 1.25
 
-	asked = w.between(float64(asked), most*float64(asked))
+	asked = between(float64(asked), most*float64(asked), w.obeys)
 
 	return max(asked, w.backoff(retry)), true
 }
@@ -292,21 +305,21 @@ func (w waits) backoff(retry int) time.Duration {
 
 	const least, most = 0.75, 1.25
 
-	return w.between(least*float64(wait), most*float64(wait))
+	return between(least*float64(wait), most*float64(wait), w.longest)
 }
 
-// between is a wait drawn evenly from low to high, or to MaxBackoff when that
-// is less. The bound comes before the draw: a draw cut at MaxBackoff
-// afterwards leaves every wait that was past it exactly on it.
-func (w waits) between(low, high float64) time.Duration {
-	high = min(high, float64(w.longest))
+// between is a wait drawn evenly from low to high, or to longest when that is
+// less. The bound comes before the draw: a draw cut at longest afterwards
+// leaves every wait that was past it exactly on it.
+func between(low, high float64, longest time.Duration) time.Duration {
+	high = min(high, float64(longest))
 
 	drawn := low + (high-low)*rand.Float64() // #nosec G404 -- a jitter, not a secret
 
 	// Compared before it is converted: past the largest duration the
 	// conversion is not defined.
-	if drawn >= float64(w.longest) {
-		return w.longest
+	if drawn >= float64(longest) {
+		return longest
 	}
 
 	return time.Duration(drawn)
