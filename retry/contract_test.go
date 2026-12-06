@@ -351,17 +351,10 @@ func TestARequestThatIsNotIdempotentIsSentOnce(t *testing.T) {
 func TestNoConnectionIsNothingSent(t *testing.T) {
 	t.Parallel()
 
-	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	address := "http://" + listener.Addr().String()
-
-	// Closed, so that nothing listens where the request goes.
-	if err = listener.Close(); err != nil {
-		t.Fatal(err)
-	}
+	// Port 0 is no port a server has, and a connection to it fails at once
+	// on every system. The port of a listener that was closed is free: it
+	// may be another test's server by the time it is asked.
+	const address = "http://127.0.0.1:0"
 
 	nowhere, err := url.Parse(address)
 	if err != nil {
@@ -375,9 +368,9 @@ func TestNoConnectionIsNothingSent(t *testing.T) {
 		address string
 		op      string
 	}{
-		"a closed port":                   {xhttp.Config{Cleartext: true}, address, "dial"},
-		"a proxy on a closed port":        {xhttp.Config{Cleartext: true, Proxy: http.ProxyURL(nowhere)}, "http://server.test/", "proxyconnect"},
-		"https, a proxy on a closed port": {xhttp.Config{Cleartext: true, Proxy: http.ProxyURL(nowhere)}, "https://server.test/", "proxyconnect"},
+		"a port no server has":                   {xhttp.Config{Cleartext: true}, address, "dial"},
+		"a proxy on a port no server has":        {xhttp.Config{Cleartext: true, Proxy: http.ProxyURL(nowhere)}, "http://server.test/", "proxyconnect"},
+		"https, a proxy on a port no server has": {xhttp.Config{Cleartext: true, Proxy: http.ProxyURL(nowhere)}, "https://server.test/", "proxyconnect"},
 	} {
 		base := &counting{base: xhttp.NewTransport(sent.config)}
 

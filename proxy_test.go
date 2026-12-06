@@ -124,21 +124,11 @@ func TestAProxysCredentialsCrossNoNetworkInCleartext(t *testing.T) {
 		return []asked{{http.MethodConnect, "server.test:443", "contract/1", sent}}
 	}
 
-	// A port of this host nothing listens at: a proxy there is refused, or
-	// it is dialed.
-	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	_, port, err := net.SplitHostPort(listener.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if err = listener.Close(); err != nil {
-		t.Fatal(err)
-	}
+	// A port nothing listens at: a proxy there is refused, or it is dialed.
+	// Port 0 is no port a server has, and a connection to it fails at once
+	// on every system. The port of a listener that was closed is free: it
+	// may be another test's server by the time it is asked.
+	const port = "0"
 
 	// at is a proxy with credentials at host, where nothing listens.
 	at := func(scheme, host string) *url.URL {
